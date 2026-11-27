@@ -6,7 +6,24 @@ import html
 import logging
 import re
 import time
+from datetime import datetime
 from typing import Awaitable, Callable
+from zoneinfo import ZoneInfo
+
+NYC_TZ = ZoneInfo("America/New_York")
+
+
+def format_nyc_timestamp(iso_ts: str | None) -> str:
+    """Format an ISO-8601 UTC timestamp into a concise NYC local timestamp (e.g., 'Nov 27, 11:05 AM EST')."""
+    if not iso_ts:
+        return "Not yet recorded"
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        dt_nyc = dt.astimezone(NYC_TZ)
+        hour_12 = dt_nyc.strftime("%I").lstrip("0") or "12"
+        return f"{dt_nyc.strftime('%b')} {dt_nyc.day}, {hour_12}:{dt_nyc.strftime('%M %p %Z')}"
+    except Exception:
+        return "Recently"
 
 from telegram import (
     BotCommand,
@@ -124,6 +141,7 @@ def build_criteria_editor_keyboard(profile: SearchCriteriaProfile) -> InlineKeyb
     sqft_label = f"{profile.min_sqft:,} ft²" if profile.min_sqft else "Any"
     island_label = "ON ✅" if profile.require_open_island_kitchen else "OFF ❌"
     light_label = "ON ✅" if profile.require_high_natural_light else "OFF ❌"
+    digest_label = "ON ✅" if profile.daily_health_digest_enabled else "OFF ❌"
 
     keyboard = [
         [
@@ -162,7 +180,11 @@ def build_criteria_editor_keyboard(profile: SearchCriteriaProfile) -> InlineKeyb
         ],
         [
             InlineKeyboardButton(
-                "🔍 Run Scan With These Criteria",
+                f"💚 Daily Check-In: {digest_label}",
+                callback_data="crit|toggle_digest",
+            ),
+            InlineKeyboardButton(
+                "🔍 Run Scan Now",
                 callback_data="act|scan",
             ),
         ],
@@ -368,7 +390,10 @@ class TelegramAgentBot:
         )
 
     async def send_info_message(
-        self, text_html: str, target_chat_id: int | None = None
+        self,
+        text_html: str,
+        target_chat_id: int | None = None,
+        disable_notification: bool = False,
     ) -> None:
         """Send an informational HTML status banner to the configured Telegram chat."""
         chat_id = target_chat_id or self.config.telegram_allowed_chat_id
@@ -380,6 +405,7 @@ class TelegramAgentBot:
                 text=text_html,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
+                disable_notification=disable_notification,
             )
         except Exception as exc:
             logger.error("Failed sending info banner to Telegram: %s", exc)
@@ -474,6 +500,7 @@ class TelegramAgentBot:
         sqft_str = f"{profile.min_sqft:,} ft²" if profile.min_sqft else "Any (Not restricted)"
         island_str = "Mandatory ✅" if profile.require_open_island_kitchen else "Preferred (Optional)"
         light_str = "Mandatory ✅" if profile.require_high_natural_light else "Preferred (Optional)"
+        digest_str = "ON ✅ (1×/day silent)" if profile.daily_health_digest_enabled else "OFF ❌"
 
         lines = [
             "⚙️ <b>Current Active Search Criteria</b>",
@@ -486,6 +513,7 @@ class TelegramAgentBot:
             f"• 📏 <b>Minimum SqFt:</b> {sqft_str}",
             f"• 🍳 <b>Open Island / Breakfast Bar Kitchen:</b> {island_str}",
             f"• ☀️ <b>High Natural Light (High Floor / Corner / Open Exp):</b> {light_str}",
+            f"• 💚 <b>Quiet Daily Health Check-In:</b> {digest_str}",
             "",
             "<b>100-Point Ranking Rubric (Orders Qualifying Matches #1 to #N):</b>",
             "• Kitchen &amp; Island Flow: <b>0–25 pts</b>",
@@ -703,6 +731,8 @@ class TelegramAgentBot:
             profile.require_open_island_kitchen = not profile.require_open_island_kitchen
         elif action == "toggle_light":
             profile.require_high_natural_light = not profile.require_high_natural_light
+        elif action == "toggle_digest":
+            profile.daily_health_digest_enabled = not profile.daily_health_digest_enabled
 
         self.storage.save_criteria_profile(profile)
         await query.answer("Criteria updated!")
@@ -770,10 +800,8 @@ class TelegramAgentBot:
             return
         await self._execute_calibrate(update.effective_chat.id)
 
-    async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Handle /start and /status commands."""
-        if not self._is_authorized(update) or not update.effective_chat:
-            return
+    def _format_status_html(self) -> str:
+        """Build HTML status report including automatic scan health and daily check-in state."""
         stats = self.storage.get_stats()
         criteria = self.storage.get_criteria_profile()
         hoods = ", ".join(criteria.neighborhoods)
@@ -785,7 +813,37 @@ class TelegramAgentBot:
             if is_calibrated
             else f"⏳ StreetEasy Top-{criteria.calibration_batch_size} Calibration Pending"
         )
-        msg = (
+        last_scan_ts = format_nyc_timestamp(criteria.last_scan_at)
+        today_nyc = datetime.now(NYC_TZ).date().isoformat()
+        scans_today = (
+            criteria.scans_completed_today
+            if criteria.scans_today_date == today_nyc
+            else 0
+        )
+        if criteria.last_scan_error:
+            health_line = (
+                f"• <b>Last Scan Health:</b> ⚠️ {html.escape(criteria.last_scan_error)} "
+                f"(consecutive issues: <b>{criteria.consecutive_failed_scans}</b>)\n"
+            )
+        elif criteria.last_scan_at:
+            health_line = (
+                f"• <b>Last Scan Result:</b> ✅ Healthy — <b>{criteria.last_scan_scraped}</b> checked, "
+                f"<b>{criteria.last_scan_new_evaluated}</b> new evaluated, "
+                f"<b>{criteria.last_scan_alerts_sent}</b> matched\n"
+            )
+        else:
+            health_line = "• <b>Last Scan Result:</b> Waiting for next scan cycle\n"
+
+        digest_status = (
+            f"ON ✅ (quiet, 1×/day • last sent: {html.escape(criteria.last_health_digest_date)})"
+            if criteria.daily_health_digest_enabled and criteria.last_health_digest_date
+            else (
+                "ON ✅ (quiet, 1×/day)"
+                if criteria.daily_health_digest_enabled
+                else "OFF ❌"
+            )
+        )
+        return (
             "🏛️ <b>UES Family Rental Agent — Active (StreetEasy Exclusive)</b>\n\n"
             f"• <b>Source:</b> StreetEasy Only (100% Verified UES Inventory)\n"
             f"• <b>Mode:</b> {cal_str}\n"
@@ -794,6 +852,10 @@ class TelegramAgentBot:
             f"• <b>Max Rent:</b> ${criteria.max_monthly_rent:,}/month\n"
             "• <b>Selection Policy:</b> Shows <b>100% of new StreetEasy apartments meeting your active + learned criteria</b>, ranked #1 to #N\n"
             f"• <b>Scan Interval:</b> Every {self.config.scan_interval_minutes} mins\n\n"
+            "🩺 <b>Automatic Scan Health:</b>\n"
+            f"• <b>Last Scan:</b> {html.escape(last_scan_ts)} (Scans today: <b>{scans_today}</b>)\n"
+            f"{health_line}"
+            f"• <b>Quiet Daily Check-In:</b> {digest_status}\n\n"
             "📈 <b>Memory &amp; Scan Stats:</b>\n"
             f"• Listings Evaluated: <b>{stats['total_evaluated']}</b>\n"
             f"• Alerts Sent: <b>{stats['total_alerted']}</b>\n"
@@ -801,6 +863,12 @@ class TelegramAgentBot:
             f"(<b>{stats['feedback_with_reasons']}</b> detailed reasons learned)\n\n"
             "💡 Send <b>/actions</b> for all capabilities or <b>/criteria</b> to view/edit your filters."
         )
+
+    async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Handle /start and /status commands."""
+        if not self._is_authorized(update) or not update.effective_chat:
+            return
+        msg = self._format_status_html()
         if self.app:
             await self.app.bot.send_message(
                 chat_id=update.effective_chat.id,

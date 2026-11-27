@@ -627,5 +627,213 @@ def test_microlink_dom_search_and_detail_parsers() -> None:
     assert "Washer/dryer" in det["features"]
 
 
+def test_jina_html_mode_search_and_detail_payload_parsing() -> None:
+    from src.scrapers.streeteasy import StreetEasyUESScraper
+
+    scraper = StreetEasyUESScraper()
+
+    jina_html_search = """
+    <main>
+      <h1>50 All Upper East Side, Manhattan NY Apartments for Rent under $25,000</h1>
+      <ul>
+        <li>
+          <span>Condo in Carnegie Hill</span>
+          <a href="https://streeteasy.com/building/the-langdon/7a">288 East 88th Street #7A</a>
+          <span>$22,950 base rent</span>
+          <ul><li>3 beds</li><li>3 baths</li><li>1,950 ft²</li></ul>
+          <img alt="288 East 88th Street image 1 of 12" src="https://photos.zillowstatic.com/fp/aaaa2222bbbb3333cccc4444dddd5555-p_e.webp" />
+        </li>
+      </ul>
+    </main>
+    """
+    items, tot = scraper._parse_jina_search_payload(jina_html_search)
+    assert tot == 50
+    assert len(items) == 1
+    assert items[0].listing_id == "se:the-langdon-7a"
+    assert items[0].address == "288 East 88th Street"
+    assert items[0].unit == "#7A"
+    assert items[0].price == 22950
+
+    jina_html_detail = (
+        "<main><div>288 East 88th Street #7A • 1,950 ft²</div>"
+        "<img alt='photo 1' src='https://photos.zillowstatic.com/fp/1234567890abcdef1234567890abcdef-se_large_800_400.webp'/>"
+        "<section><h2>About</h2><p>Bright 3BR with open island kitchen.</p></section>"
+        "<section><h2>Home features</h2><ul><li>Washer/dryer</li></ul></section>"
+        + (" " * 800)
+        + "</main>"
+    )
+    parsed_det = scraper._parse_jina_detail_payload(jina_html_detail)
+    assert parsed_det["reachable"] is True
+    assert parsed_det["valid"] is True
+    assert parsed_det["sqft"] == 1950
+    assert len(parsed_det["photo_urls"]) == 1
+    assert "Washer/dryer" in parsed_det["features"]
+
+
+@pytest.mark.asyncio
+async def test_quiet_daily_health_checkin_and_failure_alerts(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from src.scrapers.base import BaseScraper
+
+    class SwitchableScraper(BaseScraper):
+        source_name = "StreetEasy"
+
+        def __init__(self, items: list[Listing]) -> None:
+            super().__init__()
+            self.items = items
+
+        async def fetch_listings(self) -> list[Listing]:
+            return list(self.items)
+
+    seen_listing = Listing(
+        listing_id="se:already-seen-1",
+        source="StreetEasy",
+        url="https://streeteasy.com/building/test/10a",
+        address="200 East 82nd Street",
+        unit="#10A",
+        neighborhood="Yorkville",
+        price=14000,
+        bedrooms=3.0,
+        bathrooms=2.5,
+        floor_info="10th Floor",
+        description="Already baselined listing.",
+    )
+
+    config = make_test_config(tmp_path)
+    storage = LocalJSONStorage(config.local_storage_path)
+    storage.save_baseline_seen_listing(seen_listing, "Already seen")
+
+    scraper = SwitchableScraper([seen_listing])
+    runner = UESRentalAgentRunner(config=config, storage=storage, scrapers=[scraper])
+
+    sent_banners: list[tuple[str, bool]] = []
+
+    async def fake_send_info(
+        text_html: str,
+        target_chat_id: int | None = None,
+        disable_notification: bool = False,
+    ) -> None:
+        sent_banners.append((text_html, disable_notification))
+
+    runner.bot.send_info_message = fake_send_info  # type: ignore[method-assign]
+
+    # 1. Automatic scan at 6:00 AM EST (11:00 UTC) -> too early for daily check-in
+    early_morning = datetime(2026, 11, 27, 11, 0, tzinfo=timezone.utc)
+    await runner.run_scan_cycle(dry_run=False, is_automatic=True, now_utc=early_morning)
+    assert len(sent_banners) == 0
+    prof = storage.get_criteria_profile()
+    assert prof.last_scan_scraped == 1
+    assert prof.scans_completed_today == 1
+
+    # 2. Automatic scan at 10:00 AM EST (15:00 UTC) -> sends ONE quiet daily check-in
+    mid_morning = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)
+    await runner.run_scan_cycle(dry_run=False, is_automatic=True, now_utc=mid_morning)
+    assert len(sent_banners) == 1
+    assert "Daily Health Check" in sent_banners[0][0]
+    assert sent_banners[0][1] is True  # silent notification!
+
+    # 3. Second daytime scan same day at 4:00 PM EST -> NO duplicate daily check-in
+    afternoon = datetime(2026, 11, 27, 21, 0, tzinfo=timezone.utc)
+    await runner.run_scan_cycle(dry_run=False, is_automatic=True, now_utc=afternoon)
+    assert len(sent_banners) == 1
+    assert storage.get_criteria_profile().scans_completed_today == 3
+
+    # Verify /status shows automatic scan telemetry
+    status_html = runner.bot._format_status_html()
+    assert "Automatic Scan Health" in status_html
+    assert "Healthy" in status_html
+    assert "2026-11-27" in status_html
+
+    # 4. Simulate two consecutive 0-listing scans -> fires one quiet failure warning
+    scraper.items = []
+    next_day_1 = datetime(2026, 11, 28, 14, 0, tzinfo=timezone.utc)
+    next_day_2 = datetime(2026, 11, 28, 20, 0, tzinfo=timezone.utc)
+    await runner.run_scan_cycle(dry_run=False, is_automatic=True, now_utc=next_day_1)
+    assert len(sent_banners) == 1  # single blip doesn't spam
+    await runner.run_scan_cycle(dry_run=False, is_automatic=True, now_utc=next_day_2)
+    assert len(sent_banners) == 2
+    assert "Automatic Scan Health Warning" in sent_banners[1][0]
+    assert sent_banners[1][1] is True
+    assert storage.get_criteria_profile().consecutive_failed_scans == 2
+
+    # 5. Recovery resets failure counter and error message
+    scraper.items = [seen_listing]
+    next_day_3 = datetime(2026, 11, 29, 15, 0, tzinfo=timezone.utc)
+    await runner.run_scan_cycle(dry_run=False, is_automatic=True, now_utc=next_day_3)
+    recovered = storage.get_criteria_profile()
+    assert recovered.consecutive_failed_scans == 0
+    assert recovered.last_scan_error == ""
+    assert len(sent_banners) == 3
+    assert "Daily Health Check" in sent_banners[2][0]
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_supports_get_and_head_and_rejects_post(tmp_path: Path) -> None:
+    import asyncio
+    import httpx
+
+    config = make_test_config(tmp_path)
+    storage = LocalJSONStorage(config.local_storage_path)
+    runner = UESRentalAgentRunner(config=config, storage=storage, scrapers=[MockUESScraper()])
+    runner._last_scan_at = "2026-11-27T15:00:00+00:00"
+    runner._last_scan_scraped = 50
+    runner._consecutive_failed_scans = 0
+
+    server = await asyncio.start_server(runner._handle_health_client, host="127.0.0.1", port=0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
+            r_get = await client.get("/healthz")
+            assert r_get.status_code == 200
+            assert r_get.headers.get("x-content-type-options") == "nosniff"
+            assert r_get.headers.get("x-frame-options") == "DENY"
+            data = r_get.json()
+            assert data["status"] == "ok"
+            assert data["last_scan_scraped"] == 50
+
+            r_head = await client.head("/healthz")
+            assert r_head.status_code == 200
+            assert r_head.content == b""
+            assert int(r_head.headers["content-length"]) == len(r_get.content)
+
+            r_post = await client.post("/healthz")
+            assert r_post.status_code == 405
+            assert "HEAD" in r_post.headers.get("allow", "")
+
+            r_missing = await client.get("/does-not-exist")
+            assert r_missing.status_code == 404
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def test_supabase_resilient_client_recycles_on_transport_error() -> None:
+    import httpx
+    from src.storage import SupabaseStorage, _ResilientPostgRESTClient
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        SupabaseStorage(supabase_url="http://example.com", supabase_key="dummy")
+
+    client = _ResilientPostgRESTClient(headers={"apikey": "test"}, timeout=5.0)
+    attempts = {"n": 0}
+
+    class FakeInner:
+        def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise httpx.RemoteProtocolError("Server disconnected")
+            return httpx.Response(200, json={"ok": True})
+
+        def close(self) -> None:
+            pass
+
+    client._client = FakeInner()  # type: ignore[assignment]
+    client._recycle_client = lambda: setattr(client, "_client", FakeInner())  # type: ignore[method-assign]
+    resp = client.get("https://example.supabase.co/rest/v1/listings")
+    assert resp.status_code == 200
+    assert attempts["n"] == 2
+
+
+
 
 

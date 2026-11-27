@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import html
+import json
 import logging
 import os
 import signal
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
-from src.bot import TelegramAgentBot, format_telegram_alert_html
+from src.bot import (
+    NYC_TZ,
+    TelegramAgentBot,
+    format_nyc_timestamp,
+    format_telegram_alert_html,
+)
 from src.config import AgentConfig
 from src.evaluator import GeminiListingEvaluator
 from src.filters import prefilter_listing
@@ -26,6 +34,9 @@ from src.storage import StorageBackend, create_storage_backend
 logger = logging.getLogger(__name__)
 
 MAX_CALIBRATION_GEMINI_EVALS = 20
+DAILY_DIGEST_EARLIEST_HOUR_NYC = 8
+FAILURE_ALERT_THRESHOLD = 2
+FAILURE_ALERT_COOLDOWN_HOURS = 12
 
 
 def _calibration_candidate_priority(listing: Listing) -> tuple[int, ...]:
@@ -101,6 +112,9 @@ class UESRentalAgentRunner:
         )
         self._scan_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
+        self._last_scan_at: str | None = None
+        self._last_scan_scraped: int = 0
+        self._consecutive_failed_scans: int = 0
 
     def _get_live_streeteasy_scraper(self) -> StreetEasyUESScraper | None:
         for scraper in self.scrapers:
@@ -109,7 +123,7 @@ class UESRentalAgentRunner:
         return None
 
     async def _manual_scan_From_telegram(self) -> dict[str, int]:
-        report = await self.run_scan_cycle()
+        report = await self.run_scan_cycle(is_automatic=False)
         return {
             "scraped_count": report.scraped_count,
             "already_seen_count": report.already_seen_count,
@@ -370,7 +384,12 @@ class UESRentalAgentRunner:
                 "calibration_sent": sent_count,
             }
 
-    async def run_scan_cycle(self, dry_run: bool = False) -> ScanCycleReport:
+    async def run_scan_cycle(
+        self,
+        dry_run: bool = False,
+        is_automatic: bool = False,
+        now_utc: datetime | None = None,
+    ) -> ScanCycleReport:
         """
         Execute a complete StreetEasy scan cycle (New-Listings-Only Mode):
         1. Scrape active StreetEasy UES candidates.
@@ -379,6 +398,7 @@ class UESRentalAgentRunner:
         4. Verify live StreetEasy link & enrich detail page (floorplans, photos, description, amenities).
         5. Evaluate & score via Gemini Vision with dynamic feedback memory injection (Stage 2).
         6. Rank qualifying new apartments #1 to #N (capped at max_alerts_per_scan) and send in ranked order.
+        7. Persist scan health telemetry and, on automatic scans, send a quiet 1x/day health check-in or outage warning.
         """
         async with self._scan_lock:
             report = ScanCycleReport()
@@ -507,7 +527,172 @@ class UESRentalAgentRunner:
                 report.below_threshold_count,
                 report.high_conviction_alerts_sent,
             )
+            await self._record_scan_outcome(
+                report=report,
+                seen_count=len(seen_ids),
+                is_automatic=is_automatic,
+                dry_run=dry_run,
+                now_utc=now_utc,
+            )
             return report
+
+    def _format_interval_label(self) -> str:
+        mins = self.config.scan_interval_minutes
+        if mins >= 60 and mins % 60 == 0:
+            hours = mins // 60
+            return f"Every {hours} hour" if hours == 1 else f"Every {hours} hours"
+        return f"Every {mins} mins"
+
+    async def _record_scan_outcome(
+        self,
+        report: ScanCycleReport,
+        seen_count: int,
+        is_automatic: bool,
+        dry_run: bool,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Persist scan health telemetry and emit quiet daily check-in or outage warning on automatic scans."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        now_nyc = now_dt.astimezone(NYC_TZ)
+        today_nyc = now_nyc.date().isoformat()
+
+        criteria = self.storage.get_criteria_profile()
+        criteria.last_scan_at = now_iso
+        criteria.last_scan_scraped = report.scraped_count
+        criteria.last_scan_new_evaluated = report.gemini_evaluated_count
+        criteria.last_scan_alerts_sent = report.high_conviction_alerts_sent
+
+        if criteria.scans_today_date == today_nyc:
+            criteria.scans_completed_today += 1
+        else:
+            criteria.scans_today_date = today_nyc
+            criteria.scans_completed_today = 1
+
+        if report.scraped_count > 0:
+            criteria.consecutive_failed_scans = 0
+            criteria.last_scan_error = ""
+        else:
+            criteria.consecutive_failed_scans += 1
+            criteria.last_scan_error = (
+                "StreetEasy returned 0 listings (upstream rate-limit or proxy cooldown)"
+            )
+
+        self._last_scan_at = criteria.last_scan_at
+        self._last_scan_scraped = criteria.last_scan_scraped
+        self._consecutive_failed_scans = criteria.consecutive_failed_scans
+
+        should_send_daily_digest = False
+        should_send_failure_alert = False
+
+        if is_automatic and not dry_run:
+            if report.scraped_count > 0:
+                if report.high_conviction_alerts_sent > 0:
+                    # Qualifying match alerts already proved the agent is alive today
+                    criteria.last_health_digest_date = today_nyc
+                elif (
+                    criteria.daily_health_digest_enabled
+                    and now_nyc.hour >= DAILY_DIGEST_EARLIEST_HOUR_NYC
+                    and criteria.last_health_digest_date != today_nyc
+                ):
+                    criteria.last_health_digest_date = today_nyc
+                    should_send_daily_digest = True
+            elif criteria.consecutive_failed_scans >= FAILURE_ALERT_THRESHOLD:
+                cooldown_ok = True
+                if criteria.last_failure_alert_at:
+                    try:
+                        prev_dt = datetime.fromisoformat(
+                            criteria.last_failure_alert_at.replace("Z", "+00:00")
+                        )
+                        cooldown_ok = (now_dt - prev_dt) >= timedelta(
+                            hours=FAILURE_ALERT_COOLDOWN_HOURS
+                        )
+                    except Exception:
+                        cooldown_ok = True
+                if cooldown_ok:
+                    criteria.last_failure_alert_at = now_iso
+                    should_send_failure_alert = True
+
+        try:
+            self.storage.save_criteria_profile(criteria)
+        except Exception as exc:
+            logger.warning("Could not persist scan telemetry to storage: %s", exc)
+
+        if should_send_daily_digest:
+            ts_label = html.escape(format_nyc_timestamp(now_iso))
+            interval_label = html.escape(self._format_interval_label())
+            await self.bot.send_info_message(
+                "💚 <b>Daily Health Check — Still Watching StreetEasy</b>\n"
+                f"• <b>Last Auto Scan:</b> {ts_label}\n"
+                f"• <b>Active UES Listings Checked:</b> <b>{report.scraped_count}</b> "
+                f"(<b>{report.gemini_evaluated_count}</b> new evaluated, <b>0</b> matched all criteria)\n"
+                f"• <b>Seen Inventory Tracked:</b> <b>{seen_count}</b> apartments\n"
+                f"• <b>Schedule:</b> {interval_label} <i>(quiet 1×/day check-in; toggle in /criteria)</i>",
+                disable_notification=True,
+            )
+        elif should_send_failure_alert:
+            interval_label = html.escape(self._format_interval_label())
+            safe_err = html.escape(criteria.last_scan_error)
+            await self.bot.send_info_message(
+                "⚠️ <b>Automatic Scan Health Warning</b>\n"
+                f"• The last <b>{criteria.consecutive_failed_scans}</b> scheduled StreetEasy scans did not fetch live listings.\n"
+                f"• <b>Status:</b> {safe_err}\n"
+                f"• I will keep retrying automatically ({interval_label.lower()}). Send /status or /scan to inspect.",
+                disable_notification=True,
+            )
+
+    async def _record_scan_exception(
+        self,
+        safe_error_summary: str,
+        is_automatic: bool = True,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Persist a safe generic failure state and notify on repeated automatic scan errors."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        self._last_scan_at = now_iso
+        self._last_scan_scraped = 0
+        self._consecutive_failed_scans += 1
+
+        try:
+            criteria = self.storage.get_criteria_profile()
+            criteria.last_scan_at = now_iso
+            criteria.last_scan_scraped = 0
+            criteria.last_scan_new_evaluated = 0
+            criteria.last_scan_alerts_sent = 0
+            criteria.consecutive_failed_scans += 1
+            criteria.last_scan_error = safe_error_summary
+            self._consecutive_failed_scans = criteria.consecutive_failed_scans
+
+            should_alert = False
+            if is_automatic and criteria.consecutive_failed_scans >= FAILURE_ALERT_THRESHOLD:
+                cooldown_ok = True
+                if criteria.last_failure_alert_at:
+                    try:
+                        prev_dt = datetime.fromisoformat(
+                            criteria.last_failure_alert_at.replace("Z", "+00:00")
+                        )
+                        cooldown_ok = (now_dt - prev_dt) >= timedelta(
+                            hours=FAILURE_ALERT_COOLDOWN_HOURS
+                        )
+                    except Exception:
+                        cooldown_ok = True
+                if cooldown_ok:
+                    criteria.last_failure_alert_at = now_iso
+                    should_alert = True
+
+            self.storage.save_criteria_profile(criteria)
+            if should_alert:
+                interval_label = html.escape(self._format_interval_label())
+                await self.bot.send_info_message(
+                    "⚠️ <b>Automatic Scan Health Warning</b>\n"
+                    f"• The last <b>{criteria.consecutive_failed_scans}</b> scheduled scans encountered an error.\n"
+                    f"• <b>Status:</b> {html.escape(safe_error_summary)}\n"
+                    f"• I will keep retrying automatically ({interval_label.lower()}). Send /status to check health.",
+                    disable_notification=True,
+                )
+        except Exception as exc:
+            logger.warning("Could not persist scan exception telemetry: %s", exc)
 
     def request_shutdown(self) -> None:
         """Signal the background daemon loop to exit cleanly."""
@@ -522,7 +707,8 @@ class UESRentalAgentRunner:
             request_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             parts = request_line.decode("utf-8", errors="ignore").strip().split(" ")
             method = parts[0].upper() if parts else ""
-            path = parts[1] if len(parts) > 1 else "/"
+            raw_target = parts[1] if len(parts) > 1 else "/"
+            path = raw_target.split("?", 1)[0]
 
             while True:
                 line = await asyncio.wait_for(reader.readline(), timeout=5.0)
@@ -538,10 +724,11 @@ class UESRentalAgentRunner:
                 "Connection: close\r\n"
             )
 
-            if method != "GET":
+            if method not in ("GET", "HEAD"):
                 body = b'{"error":"Method Not Allowed"}'
                 resp = (
                     "HTTP/1.1 405 Method Not Allowed\r\n"
+                    "Allow: GET, HEAD\r\n"
                     "Content-Type: application/json\r\n"
                     f"Content-Length: {len(body)}\r\n"
                     f"{security_headers}\r\n"
@@ -551,21 +738,31 @@ class UESRentalAgentRunner:
                 return
 
             if path in ("/", "/health", "/healthz"):
-                body = b'{"status":"ok","agent":"ues-family-rental-agent","source":"StreetEasy"}'
-                resp = (
+                payload = {
+                    "status": "ok",
+                    "agent": "ues-family-rental-agent",
+                    "source": "StreetEasy",
+                    "last_scan_at": self._last_scan_at,
+                    "last_scan_scraped": self._last_scan_scraped,
+                    "consecutive_failed_scans": self._consecutive_failed_scans,
+                }
+                body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                headers_bytes = (
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: application/json\r\n"
                     f"Content-Length: {len(body)}\r\n"
                     f"{security_headers}\r\n"
-                ).encode("utf-8") + body
+                ).encode("utf-8")
+                resp = headers_bytes if method == "HEAD" else headers_bytes + body
             else:
                 body = b'{"error":"Not Found"}'
-                resp = (
+                headers_bytes = (
                     "HTTP/1.1 404 Not Found\r\n"
                     "Content-Type: application/json\r\n"
                     f"Content-Length: {len(body)}\r\n"
                     f"{security_headers}\r\n"
-                ).encode("utf-8") + body
+                ).encode("utf-8")
+                resp = headers_bytes if method == "HEAD" else headers_bytes + body
 
             writer.write(resp)
             await writer.drain()
@@ -589,6 +786,14 @@ class UESRentalAgentRunner:
                 loop.add_signal_handler(sig, self.request_shutdown)
             except NotImplementedError:
                 pass
+
+        try:
+            initial_criteria = self.storage.get_criteria_profile()
+            self._last_scan_at = initial_criteria.last_scan_at
+            self._last_scan_scraped = initial_criteria.last_scan_scraped
+            self._consecutive_failed_scans = initial_criteria.consecutive_failed_scans
+        except Exception as exc:
+            logger.debug("Could not preload scan telemetry at startup: %s", exc)
 
         health_server: asyncio.AbstractServer | None = None
         port_str = os.getenv("PORT", "").strip()
@@ -632,7 +837,7 @@ class UESRentalAgentRunner:
                             criteria.streeteasy_calibration_v2_completed = True
                             criteria.streeteasy_calibration_v3_completed = True
                             self.storage.save_criteria_profile(criteria)
-                            await self.run_scan_cycle()
+                            await self.run_scan_cycle(is_automatic=True)
                         else:
                             logger.info(
                                 "Empty baseline detected — running initial Top-%d StreetEasy calibration batch...",
@@ -640,9 +845,13 @@ class UESRentalAgentRunner:
                             )
                             await self.run_calibration_batch(limit=criteria.calibration_batch_size)
                     else:
-                        await self.run_scan_cycle()
+                        await self.run_scan_cycle(is_automatic=True)
                 except Exception as exc:
                     logger.error("Error in scan/calibration cycle: %s", exc, exc_info=True)
+                    await self._record_scan_exception(
+                        "Scheduled scan encountered a temporary network or storage error",
+                        is_automatic=True,
+                    )
 
                 try:
                     await asyncio.wait_for(

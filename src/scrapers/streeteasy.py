@@ -393,8 +393,9 @@ class StreetEasyUESScraper(BaseScraper):
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
             ),
-            "Accept": "text/plain, text/markdown, */*;q=0.8",
+            "Accept": "text/html, text/plain, */*;q=0.8",
             "X-Target-Selector": "main",
+            "X-Return-Format": "html",
         }
         jina_key = os.getenv("JINA_API_KEY", "").strip()
         if jina_key:
@@ -424,6 +425,25 @@ class StreetEasyUESScraper(BaseScraper):
             if idx + 1 < len(attempts):
                 await asyncio.sleep(1.5)
         return None
+
+    def _parse_jina_search_payload(self, body: str) -> tuple[list[Listing], int | None]:
+        """Parse r.jina.ai search payload (HTML via X-Return-Format: html, with markdown fallback)."""
+        head_lower = body[:4000].lower()
+        if "<li" in head_lower or "<main" in head_lower or "<a " in head_lower:
+            items, tot = self.parse_microlink_search_html(body)
+            if items:
+                return items, tot
+        return self.parse_jina_markdown(body)
+
+    @staticmethod
+    def _parse_jina_detail_payload(body: str) -> dict[str, Any]:
+        """Parse r.jina.ai detail-page payload (HTML via X-Return-Format: html, with markdown fallback)."""
+        head_lower = body[:4000].lower()
+        if "<main" in head_lower or "<img" in head_lower or "<h2" in head_lower or "<div" in head_lower:
+            parsed = parse_microlink_detail_html(body)
+            if parsed.get("reachable"):
+                return parsed
+        return parse_streeteasy_detail_markdown(body)
 
     async def _fetch_via_microlink_html(
         self, client: httpx.AsyncClient, target_se_url: str
@@ -512,17 +532,17 @@ class StreetEasyUESScraper(BaseScraper):
     ) -> tuple[list[Listing], int | None, bool]:
         """
         Fetch and parse a single StreetEasy search page across 3 independent cloud providers:
-        1. r.jina.ai (20 RPM rolling window, rich 4-slide card previews)
+        1. r.jina.ai (20 RPM rolling window, DOM <main> HTML via X-Return-Format: html)
         2. api.microlink.io (Vercel/Lambda headless browser DOM <main> HTML)
         3. markdown.new (Cloudflare Browser Rendering)
         Returns (listings, total_expected, fetched_ok).
         """
         se_url = self._build_raw_streeteasy_search_url(page=page)
 
-        # 1. Try r.jina.ai
-        md_jina = await self._fetch_via_jina(client, se_url, is_detail=False)
-        if md_jina:
-            items, tot = self.parse_jina_markdown(md_jina)
+        # 1. Try r.jina.ai (DOM HTML mode with markdown fallback)
+        jina_body = await self._fetch_via_jina(client, se_url, is_detail=False)
+        if jina_body:
+            items, tot = self._parse_jina_search_payload(jina_body)
             if items:
                 return items, tot, True
 
@@ -545,9 +565,9 @@ class StreetEasyUESScraper(BaseScraper):
             logger.info("[StreetEasy] Waiting 12s for Jina shared-IP window reset on page 1...")
             await asyncio.sleep(12.0)
             self._provider_cooldowns.pop("jina", None)
-            md_retry = await self._fetch_via_jina(client, se_url, is_detail=False)
-            if md_retry:
-                items, tot = self.parse_jina_markdown(md_retry)
+            jina_retry = await self._fetch_via_jina(client, se_url, is_detail=False)
+            if jina_retry:
+                items, tot = self._parse_jina_search_payload(jina_retry)
                 if items:
                     return items, tot, True
 
@@ -573,7 +593,7 @@ class StreetEasyUESScraper(BaseScraper):
         try:
             parsed: dict[str, Any] | None = None
 
-            # Try markdown.new first if not rate-limited, then Microlink DOM, then Jina
+            # Try markdown.new first if not rate-limited, then Microlink DOM, then Jina DOM HTML
             md_detail = await self._fetch_via_markdown_new(http_client, listing.url)
             if md_detail:
                 parsed = parse_streeteasy_detail_markdown(md_detail)
@@ -584,9 +604,9 @@ class StreetEasyUESScraper(BaseScraper):
                     parsed = parse_microlink_detail_html(ml_html)
 
             if not parsed or not parsed.get("reachable"):
-                jina_md = await self._fetch_via_jina(http_client, listing.url, is_detail=True)
-                if jina_md:
-                    parsed = parse_streeteasy_detail_markdown(jina_md)
+                jina_body = await self._fetch_via_jina(http_client, listing.url, is_detail=True)
+                if jina_body:
+                    parsed = self._parse_jina_detail_payload(jina_body)
 
             if not parsed or not parsed.get("reachable"):
                 # Listing was just discovered on StreetEasy's live search page; keep search-card data

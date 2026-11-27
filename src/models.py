@@ -68,6 +68,55 @@ class SearchCriteriaProfile(BaseModel):
         le=50,
         description="Maximum alerts sent in a single scan cycle so notifications are never overwhelming.",
     )
+    daily_health_digest_enabled: bool = Field(
+        default=True,
+        description="Send one quiet (silent) Telegram health check-in per day confirming automatic scans are running.",
+    )
+    last_scan_at: str | None = Field(
+        default=None,
+        description="ISO-8601 UTC timestamp of the most recent completed scan cycle.",
+    )
+    last_scan_scraped: int = Field(
+        default=0,
+        ge=0,
+        description="Number of active StreetEasy listings fetched during the last scan.",
+    )
+    last_scan_new_evaluated: int = Field(
+        default=0,
+        ge=0,
+        description="Number of brand-new listings evaluated during the last scan.",
+    )
+    last_scan_alerts_sent: int = Field(
+        default=0,
+        ge=0,
+        description="Number of qualifying alerts sent during the last scan.",
+    )
+    last_scan_error: str = Field(
+        default="",
+        description="Safe generic error status from the most recent failed scan, empty when healthy.",
+    )
+    consecutive_failed_scans: int = Field(
+        default=0,
+        ge=0,
+        description="Consecutive automatic scans that returned 0 listings or failed.",
+    )
+    last_health_digest_date: str | None = Field(
+        default=None,
+        description="NYC local date (YYYY-MM-DD) when the last quiet daily health check-in was sent.",
+    )
+    scans_today_date: str | None = Field(
+        default=None,
+        description="NYC local date (YYYY-MM-DD) tracked by scans_completed_today.",
+    )
+    scans_completed_today: int = Field(
+        default=0,
+        ge=0,
+        description="Count of scans completed on scans_today_date.",
+    )
+    last_failure_alert_at: str | None = Field(
+        default=None,
+        description="ISO-8601 UTC timestamp when the last automatic outage alert was sent.",
+    )
     updated_at: str = Field(default_factory=utc_now_iso)
 
 

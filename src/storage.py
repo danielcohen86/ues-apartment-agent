@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import tempfile
+import threading
+import time
 import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -500,6 +502,61 @@ class LocalJSONStorage(StorageBackend):
         }
 
 
+class _ResilientPostgRESTClient:
+    """Thread-safe httpx.Client wrapper that recycles dropped idle sockets and retries transient errors."""
+
+    def __init__(self, headers: dict[str, str], timeout: float = 15.0) -> None:
+        self._headers = dict(headers)
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._client = httpx.Client(headers=self._headers, timeout=self._timeout)
+
+    def _recycle_client(self) -> None:
+        try:
+            self._client.close()
+        except Exception:
+            pass
+        self._client = httpx.Client(headers=self._headers, timeout=self._timeout)
+
+    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            with self._lock:
+                try:
+                    resp = self._client.request(method, url, **kwargs)
+                    if resp.status_code in (502, 503, 504) and attempt == 0:
+                        self._recycle_client()
+                        time.sleep(1.0)
+                        continue
+                    return resp
+                except httpx.TransportError as exc:
+                    last_exc = exc
+                    self._recycle_client()
+                    if attempt == 0:
+                        logger.warning(
+                            "Supabase HTTP transport error (%s); recycled connection and retrying once.",
+                            type(exc).__name__,
+                        )
+                        time.sleep(1.0)
+                        continue
+                    raise
+        if last_exc:
+            raise last_exc
+        raise RuntimeError("Supabase request failed unexpectedly.")
+
+    def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        return self._request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        return self._request("POST", url, **kwargs)
+
+    def patch(self, url: str, **kwargs: Any) -> httpx.Response:
+        return self._request("PATCH", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any) -> httpx.Response:
+        return self._request("DELETE", url, **kwargs)
+
+
 class SupabaseStorage(StorageBackend):
     """
     Zero-cost Supabase PostgreSQL storage via parameterized PostgREST HTTPS API.
@@ -516,7 +573,14 @@ class SupabaseStorage(StorageBackend):
             raise ValueError(
                 "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required when STORAGE_BACKEND=supabase."
             )
-        self.rest_url = f"{supabase_url.rstrip('/')}/rest/v1"
+        normalized_url = supabase_url.rstrip("/")
+        if not (
+            normalized_url.startswith("https://")
+            or normalized_url.startswith("http://127.0.0.1")
+            or normalized_url.startswith("http://localhost")
+        ):
+            raise ValueError("SUPABASE_URL must use HTTPS.")
+        self.rest_url = f"{normalized_url}/rest/v1"
         self.default_criteria = default_criteria or SearchCriteriaProfile()
         self.headers = {
             "apikey": supabase_key,
@@ -524,7 +588,7 @@ class SupabaseStorage(StorageBackend):
             "Content-Type": "application/json",
             "Prefer": "return=representation",
         }
-        self._client = httpx.Client(headers=self.headers, timeout=15.0)
+        self._client = _ResilientPostgRESTClient(headers=self.headers, timeout=15.0)
 
     def is_listing_seen(self, listing_id: str) -> bool:
         resp = self._client.get(

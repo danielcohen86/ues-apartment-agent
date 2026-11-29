@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 from src.models import Listing
 from src.scrapers.base import (
     BaseScraper,
+    canonicalize_nyc_address_key,
     infer_nyc_floor_from_unit,
     infer_ues_subneighborhood,
     parse_float_count,
@@ -391,6 +392,14 @@ class StreetEasyUESScraper(BaseScraper):
         encoded_filters = quote("|".join(filters), safe=":-,")
         return f"https://streeteasy.com/for-rent/ues/{encoded_filters}?sort_by=listed_desc&page={page}"
 
+    @staticmethod
+    def _clean_jina_api_key() -> str:
+        """Read and sanitize optional JINA_API_KEY (strips quotes and accidental 'Bearer ' prefix)."""
+        raw = os.getenv("JINA_API_KEY", "").strip().strip('"').strip("'").strip()
+        if raw.lower().startswith("bearer "):
+            raw = raw[7:].strip()
+        return raw
+
     async def _fetch_via_jina(
         self, client: httpx.AsyncClient, target_se_url: str, is_detail: bool = False
     ) -> str | None:
@@ -408,8 +417,9 @@ class StreetEasyUESScraper(BaseScraper):
             "X-Target-Selector": "main",
             "X-Return-Format": "html",
         }
-        jina_key = os.getenv("JINA_API_KEY", "").strip()
-        if jina_key:
+        jina_key = self._clean_jina_api_key()
+        use_auth = bool(jina_key and self._is_provider_available("jina_auth"))
+        if use_auth:
             ua_headers["Authorization"] = f"Bearer {jina_key}"
 
         jina_url = f"https://r.jina.ai/{target_se_url}"
@@ -417,11 +427,30 @@ class StreetEasyUESScraper(BaseScraper):
 
         for idx, extra_h in enumerate(attempts):
             try:
+                req_headers = {**ua_headers, **extra_h}
                 resp = await client.get(
                     jina_url,
-                    headers={**ua_headers, **extra_h},
+                    headers=req_headers,
                     timeout=38.0,
                 )
+                # If authenticated key is rejected or free tokens exhausted (401/402/403),
+                # cool down auth for 6 hours and seamlessly retry free unauthenticated Jina.
+                if use_auth and resp.status_code in (401, 402, 403):
+                    if not is_detail:
+                        self._record_provider_event(f"jina_auth:{resp.status_code}")
+                    logger.warning(
+                        "[StreetEasy] JINA_API_KEY returned HTTP %d; falling back to free unauthenticated r.jina.ai.",
+                        resp.status_code,
+                    )
+                    self._mark_provider_cooldown("jina_auth", 21600.0)
+                    use_auth = False
+                    ua_headers.pop("Authorization", None)
+                    resp = await client.get(
+                        jina_url,
+                        headers={**ua_headers, **extra_h},
+                        timeout=38.0,
+                    )
+
                 if resp.status_code == 200 and len(resp.text) > 1200:
                     if "Access to this page has been denied" not in resp.text:
                         return resp.text
@@ -717,12 +746,23 @@ class StreetEasyUESScraper(BaseScraper):
             if owns_client:
                 await http_client.aclose()
 
-    async def fetch_listings(self) -> list[Listing]:
-        """Fetch all currently active UES StreetEasy listings matching bedroom/bath/rent filters."""
+    async def fetch_listings(
+        self,
+        stop_if_seen_ids: set[str] | None = None,
+        stop_if_seen_addr_keys: set[str] | None = None,
+    ) -> list[Listing]:
+        """
+        Fetch active UES StreetEasy listings sorted newest-first (`sort_by=listed_desc`).
+        When `stop_if_seen_ids` is supplied (regular New-Listings-Only scans), stops
+        paginating once a page reaches previously seen inventory, cutting proxy/token usage by ~5x.
+        """
         discovered: dict[str, Listing] = {}
         total_expected: int | None = None
         consecutive_failures = 0
         self._last_provider_events = []
+        early_stop_enabled = bool(stop_if_seen_ids and len(stop_if_seen_ids) >= 5)
+        seen_id_set = stop_if_seen_ids or set()
+        seen_addr_set = stop_if_seen_addr_keys or set()
 
         async with httpx.AsyncClient(
             timeout=self.timeout_seconds, follow_redirects=True
@@ -744,9 +784,21 @@ class StreetEasyUESScraper(BaseScraper):
                     total_expected = page_total
 
                 before_count = len(discovered)
+                seen_on_page = 0
+                unseen_on_page = 0
                 for item in page_listings:
                     if item.listing_id not in discovered:
                         discovered[item.listing_id] = item
+                    if early_stop_enabled:
+                        addr_key = canonicalize_nyc_address_key(
+                            item.address, item.unit, item.url
+                        )
+                        if item.listing_id in seen_id_set or (
+                            addr_key and addr_key in seen_addr_set
+                        ):
+                            seen_on_page += 1
+                        else:
+                            unseen_on_page += 1
 
                 added_on_page = len(discovered) - before_count
                 logger.info(
@@ -760,6 +812,14 @@ class StreetEasyUESScraper(BaseScraper):
                 if added_on_page == 0:
                     break
                 if total_expected is not None and len(discovered) >= total_expected:
+                    break
+                if early_stop_enabled and seen_on_page >= 3 and unseen_on_page < 6:
+                    logger.info(
+                        "[StreetEasy] Early-stop on page %d (%d already seen, %d unseen on newest-first page) — saving proxy tokens.",
+                        page,
+                        seen_on_page,
+                        unseen_on_page,
+                    )
                     break
 
         logger.info(

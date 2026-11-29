@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import signal
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -116,6 +117,8 @@ class UESRentalAgentRunner:
         self._last_scan_scraped: int = 0
         self._consecutive_failed_scans: int = 0
         self._last_provider_trace: str = ""
+        self._last_error_code: str = ""
+        self._last_failure_alert_mono: float = 0.0
 
     def _get_live_streeteasy_scraper(self) -> StreetEasyUESScraper | None:
         for scraper in self.scrapers:
@@ -137,9 +140,14 @@ class UESRentalAgentRunner:
     async def _calibrate_from_telegram(self) -> dict[str, int]:
         return await self.run_calibration_batch()
 
-    async def collect_candidates(self) -> list[Listing]:
+    async def collect_candidates(
+        self,
+        stop_if_seen_ids: set[str] | None = None,
+        stop_if_seen_addr_keys: set[str] | None = None,
+    ) -> list[Listing]:
         """Sync live criteria into StreetEasy scraper, fetch active listings, and deduplicate."""
         criteria = self.storage.get_criteria_profile()
+        tasks = []
         for scraper in self.scrapers:
             if isinstance(scraper, StreetEasyUESScraper):
                 scraper.update_search_parameters(
@@ -147,8 +155,15 @@ class UESRentalAgentRunner:
                     min_bathrooms=criteria.min_bathrooms,
                     max_monthly_rent=criteria.max_monthly_rent,
                 )
+                tasks.append(
+                    scraper.fetch_listings(
+                        stop_if_seen_ids=stop_if_seen_ids,
+                        stop_if_seen_addr_keys=stop_if_seen_addr_keys,
+                    )
+                )
+            else:
+                tasks.append(scraper.fetch_listings())
 
-        tasks = [scraper.fetch_listings() for scraper in self.scrapers]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         merged: dict[str, Listing] = {}
@@ -404,8 +419,11 @@ class UESRentalAgentRunner:
         async with self._scan_lock:
             report = ScanCycleReport()
             criteria = self.storage.get_criteria_profile()
-            candidates = await self.collect_candidates()
             seen_ids, seen_addr_keys = self.storage.get_seen_identifiers()
+            candidates = await self.collect_candidates(
+                stop_if_seen_ids=seen_ids,
+                stop_if_seen_addr_keys=seen_addr_keys,
+            )
             report.scraped_count = len(candidates)
             logger.info(
                 "StreetEasy scan cycle started: %d active UES listings checked", len(candidates)
@@ -592,8 +610,10 @@ class UESRentalAgentRunner:
         if report.scraped_count > 0:
             criteria.consecutive_failed_scans = 0
             criteria.last_scan_error = ""
+            self._last_error_code = ""
         else:
             criteria.consecutive_failed_scans += 1
+            self._last_error_code = "ZeroListings"
             trace_suffix = f" [{provider_trace}]" if provider_trace else ""
             criteria.last_scan_error = (
                 f"StreetEasy returned 0 listings (upstream rate-limit/cooldown){trace_suffix}"
@@ -632,6 +652,7 @@ class UESRentalAgentRunner:
                         cooldown_ok = True
                 if cooldown_ok:
                     criteria.last_failure_alert_at = now_iso
+                    self._last_failure_alert_mono = time.monotonic()
                     should_send_failure_alert = True
 
         try:
@@ -665,15 +686,25 @@ class UESRentalAgentRunner:
     async def _record_scan_exception(
         self,
         safe_error_summary: str,
+        error_code: str = "",
         is_automatic: bool = True,
         now_utc: datetime | None = None,
     ) -> None:
-        """Persist a safe generic failure state and notify on repeated automatic scan errors."""
+        """
+        Persist a safe generic failure state and notify on repeated automatic scan errors.
+        Even if the storage backend (e.g., Supabase) is unreachable, still sends a rate-limited
+        quiet Telegram outage warning using an in-memory cooldown fallback.
+        """
         now_dt = now_utc or datetime.now(timezone.utc)
         now_iso = now_dt.isoformat()
         self._last_scan_at = now_iso
         self._last_scan_scraped = 0
         self._consecutive_failed_scans += 1
+        self._last_error_code = error_code or "ScanError"
+
+        should_alert = False
+        failure_count = self._consecutive_failed_scans
+        persisted = False
 
         try:
             criteria = self.storage.get_criteria_profile()
@@ -684,8 +715,8 @@ class UESRentalAgentRunner:
             criteria.consecutive_failed_scans += 1
             criteria.last_scan_error = safe_error_summary
             self._consecutive_failed_scans = criteria.consecutive_failed_scans
+            failure_count = criteria.consecutive_failed_scans
 
-            should_alert = False
             if is_automatic and criteria.consecutive_failed_scans >= FAILURE_ALERT_THRESHOLD:
                 cooldown_ok = True
                 if criteria.last_failure_alert_at:
@@ -700,20 +731,33 @@ class UESRentalAgentRunner:
                         cooldown_ok = True
                 if cooldown_ok:
                     criteria.last_failure_alert_at = now_iso
+                    self._last_failure_alert_mono = time.monotonic()
                     should_alert = True
 
             self.storage.save_criteria_profile(criteria)
-            if should_alert:
-                interval_label = html.escape(self._format_interval_label())
-                await self.bot.send_info_message(
-                    "⚠️ <b>Automatic Scan Health Warning</b>\n"
-                    f"• The last <b>{criteria.consecutive_failed_scans}</b> scheduled scans encountered an error.\n"
-                    f"• <b>Status:</b> {html.escape(safe_error_summary)}\n"
-                    f"• I will keep retrying automatically ({interval_label.lower()}). Send /status to check health.",
-                    disable_notification=True,
-                )
+            persisted = True
         except Exception as exc:
             logger.warning("Could not persist scan exception telemetry: %s", exc)
+
+        if not persisted and is_automatic and failure_count >= FAILURE_ALERT_THRESHOLD:
+            now_mono = time.monotonic()
+            if (
+                self._last_failure_alert_mono == 0.0
+                or (now_mono - self._last_failure_alert_mono)
+                >= FAILURE_ALERT_COOLDOWN_HOURS * 3600.0
+            ):
+                self._last_failure_alert_mono = now_mono
+                should_alert = True
+
+        if should_alert:
+            interval_label = html.escape(self._format_interval_label())
+            await self.bot.send_info_message(
+                "⚠️ <b>Automatic Scan Health Warning</b>\n"
+                f"• The last <b>{failure_count}</b> scheduled scans encountered an error.\n"
+                f"• <b>Status:</b> {html.escape(safe_error_summary)}\n"
+                f"• I will keep retrying automatically ({interval_label.lower()}). Send /status to check health.",
+                disable_notification=True,
+            )
 
     def request_shutdown(self) -> None:
         """Signal the background daemon loop to exit cleanly."""
@@ -767,6 +811,7 @@ class UESRentalAgentRunner:
                     "last_scan_scraped": self._last_scan_scraped,
                     "consecutive_failed_scans": self._consecutive_failed_scans,
                     "last_provider_trace": self._last_provider_trace,
+                    "last_error_code": self._last_error_code,
                 }
                 body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
                 headers_bytes = (
@@ -829,11 +874,22 @@ class UESRentalAgentRunner:
 
         if self.bot.app is not None:
             logger.info("Starting Telegram Bot polling for inline feedback & training loop...")
-            await self.bot.app.initialize()
-            await self.bot.register_bot_commands_menu()
-            await self.bot.app.start()
-            if self.bot.app.updater:
-                await self.bot.app.updater.start_polling(drop_pending_updates=True)
+            for tg_attempt in range(3):
+                try:
+                    await self.bot.app.initialize()
+                    await self.bot.register_bot_commands_menu()
+                    await self.bot.app.start()
+                    if self.bot.app.updater:
+                        await self.bot.app.updater.start_polling(drop_pending_updates=True)
+                    break
+                except Exception as tg_exc:
+                    logger.warning(
+                        "Telegram bot startup attempt %d/3 failed (%s); retrying...",
+                        tg_attempt + 1,
+                        type(tg_exc).__name__,
+                    )
+                    if tg_attempt < 2:
+                        await asyncio.sleep(5.0)
         else:
             logger.warning(
                 "TELEGRAM_BOT_TOKEN not set; running in headless background scan mode."
@@ -871,6 +927,7 @@ class UESRentalAgentRunner:
                     logger.error("Error in scan/calibration cycle: %s", exc, exc_info=True)
                     await self._record_scan_exception(
                         "Scheduled scan encountered a temporary network or storage error",
+                        error_code=type(exc).__name__,
                         is_automatic=True,
                     )
 

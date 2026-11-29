@@ -27,6 +27,8 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
+      - key: JINA_API_KEY
+        sync: false
       - key: MIN_CONVICTION_SCORE
         value: "85"
       - key: MIN_BEDROOMS

@@ -862,6 +862,119 @@ def test_failed_scan_quick_retry_backoff_schedule(tmp_path: Path) -> None:
     assert runner._compute_next_sleep_seconds() == 21600.0  # back to 6 hours
 
 
+@pytest.mark.asyncio
+async def test_jina_api_key_sanitization_and_402_unauthenticated_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from src.scrapers.streeteasy import StreetEasyUESScraper
+
+    StreetEasyUESScraper._provider_cooldowns.clear()
+    monkeypatch.setenv("JINA_API_KEY", ' "Bearer jina_test_key_123" ')
+    assert StreetEasyUESScraper._clean_jina_api_key() == "jina_test_key_123"
+
+    scraper = StreetEasyUESScraper()
+    seen_auth_headers: list[str | None] = []
+
+    class FakeClient:
+        async def get(self, url: str, headers: dict[str, str], timeout: float) -> httpx.Response:
+            auth = headers.get("Authorization")
+            seen_auth_headers.append(auth)
+            if auth:
+                return httpx.Response(402, text="Insufficient balance")
+            return httpx.Response(200, text="<main>" + ("x" * 1500) + "</main>")
+
+    body = await scraper._fetch_via_jina(
+        FakeClient(), "https://streeteasy.com/for-rent/ues/beds>=3", is_detail=False  # type: ignore[arg-type]
+    )
+    assert body is not None and "<main>" in body
+    assert seen_auth_headers == ["Bearer jina_test_key_123", None]
+    assert "jina_auth:402" in scraper.last_provider_trace
+    assert StreetEasyUESScraper._is_provider_available("jina_auth") is False
+    StreetEasyUESScraper._provider_cooldowns.clear()
+
+
+@pytest.mark.asyncio
+async def test_smart_early_stop_pagination_saves_tokens_on_seen_inventory() -> None:
+    from src.scrapers.streeteasy import StreetEasyUESScraper
+
+    scraper = StreetEasyUESScraper(max_pages=5)
+    pages_fetched: list[int] = []
+
+    async def fake_fetch_page(
+        client: object, page: int
+    ) -> tuple[list[Listing], int | None, bool]:
+        pages_fetched.append(page)
+        items = [
+            Listing(
+                listing_id=f"se:p{page}-{i}",
+                source="StreetEasy",
+                url=f"https://streeteasy.com/building/bldg-{page}-{i}/10a",
+                address=f"{100 + page * 10 + i} East 80th Street",
+                unit="#10A",
+                neighborhood="Upper East Side",
+                price=15000,
+                bedrooms=3.0,
+                bathrooms=2.0,
+            )
+            for i in range(10)
+        ]
+        return items, 50, True
+
+    scraper._fetch_search_page_listings = fake_fetch_page  # type: ignore[method-assign]
+
+    # When 8 listings on page 1 are already seen, pagination stops on page 1 (saves 4x calls)
+    known_seen = {f"se:p1-{i}" for i in range(8)}
+    items_fast = await scraper.fetch_listings(stop_if_seen_ids=known_seen)
+    assert pages_fetched == [1]
+    assert len(items_fast) == 10
+
+    # Calibration mode (stop_if_seen_ids=None) still fetches all 5 pages
+    pages_fetched.clear()
+    items_full = await scraper.fetch_listings(stop_if_seen_ids=None)
+    assert pages_fetched == [1, 2, 3, 4, 5]
+    assert len(items_full) == 50
+
+
+@pytest.mark.asyncio
+async def test_outage_alert_fires_even_when_storage_is_unreachable(tmp_path: Path) -> None:
+    config = make_test_config(tmp_path)
+    storage = LocalJSONStorage(config.local_storage_path)
+    runner = UESRentalAgentRunner(config=config, storage=storage, scrapers=[MockUESScraper()])
+
+    def broken_get_profile() -> SearchCriteriaProfile:
+        raise RuntimeError("Supabase unreachable")
+
+    runner.storage.get_criteria_profile = broken_get_profile  # type: ignore[method-assign]
+
+    sent_alerts: list[tuple[str, bool]] = []
+
+    async def fake_send_info(
+        text_html: str,
+        target_chat_id: int | None = None,
+        disable_notification: bool = False,
+    ) -> None:
+        sent_alerts.append((text_html, disable_notification))
+
+    runner.bot.send_info_message = fake_send_info  # type: ignore[method-assign]
+
+    # 1st failure: no alert yet
+    await runner._record_scan_exception("Storage unavailable", error_code="ConnectError")
+    assert len(sent_alerts) == 0
+    assert runner._last_error_code == "ConnectError"
+
+    # 2nd consecutive failure: sends quiet Telegram outage alert even though storage failed
+    await runner._record_scan_exception("Storage unavailable", error_code="ConnectError")
+    assert len(sent_alerts) == 1
+    assert "Automatic Scan Health Warning" in sent_alerts[0][0]
+    assert sent_alerts[0][1] is True
+
+    # 3rd failure within 12h cooldown: rate-limited, no spam
+    await runner._record_scan_exception("Storage unavailable", error_code="ConnectError")
+    assert len(sent_alerts) == 1
+
+
+
 
 
 

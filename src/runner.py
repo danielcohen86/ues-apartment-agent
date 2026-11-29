@@ -115,6 +115,7 @@ class UESRentalAgentRunner:
         self._last_scan_at: str | None = None
         self._last_scan_scraped: int = 0
         self._consecutive_failed_scans: int = 0
+        self._last_provider_trace: str = ""
 
     def _get_live_streeteasy_scraper(self) -> StreetEasyUESScraper | None:
         for scraper in self.scrapers:
@@ -543,6 +544,21 @@ class UESRentalAgentRunner:
             return f"Every {hours} hour" if hours == 1 else f"Every {hours} hours"
         return f"Every {mins} mins"
 
+    def _compute_next_sleep_seconds(self) -> float:
+        """
+        Return seconds to wait before the next automatic scan.
+        When an automatic scan fails or scrapes 0 listings (e.g., transient shared-IP 429),
+        retry quickly (3m -> 10m -> 30m) instead of waiting the full 6-hour interval.
+        """
+        normal_interval = float(self.config.scan_interval_minutes * 60)
+        if self._consecutive_failed_scans <= 0:
+            return normal_interval
+        backoff_schedule = (180.0, 600.0, 1800.0)
+        idx = self._consecutive_failed_scans - 1
+        if idx < len(backoff_schedule):
+            return min(normal_interval, backoff_schedule[idx])
+        return normal_interval
+
     async def _record_scan_outcome(
         self,
         report: ScanCycleReport,
@@ -556,6 +572,10 @@ class UESRentalAgentRunner:
         now_iso = now_dt.isoformat()
         now_nyc = now_dt.astimezone(NYC_TZ)
         today_nyc = now_nyc.date().isoformat()
+
+        se_scraper = self._get_live_streeteasy_scraper()
+        provider_trace = se_scraper.last_provider_trace if se_scraper else ""
+        self._last_provider_trace = provider_trace
 
         criteria = self.storage.get_criteria_profile()
         criteria.last_scan_at = now_iso
@@ -574,8 +594,9 @@ class UESRentalAgentRunner:
             criteria.last_scan_error = ""
         else:
             criteria.consecutive_failed_scans += 1
+            trace_suffix = f" [{provider_trace}]" if provider_trace else ""
             criteria.last_scan_error = (
-                "StreetEasy returned 0 listings (upstream rate-limit or proxy cooldown)"
+                f"StreetEasy returned 0 listings (upstream rate-limit/cooldown){trace_suffix}"
             )
 
         self._last_scan_at = criteria.last_scan_at
@@ -745,6 +766,7 @@ class UESRentalAgentRunner:
                     "last_scan_at": self._last_scan_at,
                     "last_scan_scraped": self._last_scan_scraped,
                     "consecutive_failed_scans": self._consecutive_failed_scans,
+                    "last_provider_trace": self._last_provider_trace,
                 }
                 body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
                 headers_bytes = (
@@ -817,7 +839,6 @@ class UESRentalAgentRunner:
                 "TELEGRAM_BOT_TOKEN not set; running in headless background scan mode."
             )
 
-        interval_seconds = self.config.scan_interval_minutes * 60
         try:
             while not self._stop_event.is_set():
                 try:
@@ -853,9 +874,20 @@ class UESRentalAgentRunner:
                         is_automatic=True,
                     )
 
+                sleep_seconds = self._compute_next_sleep_seconds()
+                if self._consecutive_failed_scans > 0 and sleep_seconds < float(
+                    self.config.scan_interval_minutes * 60
+                ):
+                    logger.info(
+                        "Automatic scan returned 0 listings (consecutive=%d, trace=%s); scheduling quick retry in %.0fs...",
+                        self._consecutive_failed_scans,
+                        self._last_provider_trace or "none",
+                        sleep_seconds,
+                    )
+
                 try:
                     await asyncio.wait_for(
-                        self._stop_event.wait(), timeout=float(interval_seconds)
+                        self._stop_event.wait(), timeout=sleep_seconds
                     )
                 except asyncio.TimeoutError:
                     continue

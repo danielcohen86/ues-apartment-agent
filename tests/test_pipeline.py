@@ -834,6 +834,35 @@ def test_supabase_resilient_client_recycles_on_transport_error() -> None:
     assert attempts["n"] == 2
 
 
+def test_failed_scan_quick_retry_backoff_schedule(tmp_path: Path) -> None:
+    config = AgentConfig(
+        gemini_api_key="",
+        gemini_model="gemini-3.6-flash",
+        storage_backend="local",
+        local_storage_path=tmp_path / "backoff.json",
+        scan_interval_minutes=360,
+        enable_demo_mode=True,
+    )
+    storage = LocalJSONStorage(config.local_storage_path)
+    runner = UESRentalAgentRunner(config=config, storage=storage, scrapers=[MockUESScraper()])
+
+    runner._consecutive_failed_scans = 0
+    assert runner._compute_next_sleep_seconds() == 21600.0  # 6 hours
+
+    runner._consecutive_failed_scans = 1
+    assert runner._compute_next_sleep_seconds() == 180.0  # 3 minutes
+
+    runner._consecutive_failed_scans = 2
+    assert runner._compute_next_sleep_seconds() == 600.0  # 10 minutes
+
+    runner._consecutive_failed_scans = 3
+    assert runner._compute_next_sleep_seconds() == 1800.0  # 30 minutes
+
+    runner._consecutive_failed_scans = 4
+    assert runner._compute_next_sleep_seconds() == 21600.0  # back to 6 hours
+
+
+
 
 
 

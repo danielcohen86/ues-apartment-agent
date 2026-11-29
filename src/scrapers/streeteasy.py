@@ -341,6 +341,15 @@ class StreetEasyUESScraper(BaseScraper):
         self.min_bathrooms = min_bathrooms
         self.max_monthly_rent = max_monthly_rent
         self.max_pages = max_pages
+        self._last_provider_events: list[str] = []
+
+    def _record_provider_event(self, event: str) -> None:
+        if len(self._last_provider_events) < 12:
+            self._last_provider_events.append(event)
+
+    @property
+    def last_provider_trace(self) -> str:
+        return ", ".join(self._last_provider_events)
 
     @classmethod
     def _is_provider_available(cls, name: str) -> bool:
@@ -386,6 +395,8 @@ class StreetEasyUESScraper(BaseScraper):
         self, client: httpx.AsyncClient, target_se_url: str, is_detail: bool = False
     ) -> str | None:
         if not self._is_provider_available("jina"):
+            if not is_detail:
+                self._record_provider_event("jina:cooldown")
             return None
 
         ua_headers: dict[str, str] = {
@@ -414,13 +425,25 @@ class StreetEasyUESScraper(BaseScraper):
                 if resp.status_code == 200 and len(resp.text) > 1200:
                     if "Access to this page has been denied" not in resp.text:
                         return resp.text
+                    if not is_detail:
+                        self._record_provider_event("jina:denied")
                     if is_detail:
                         return None
                 elif resp.status_code in (429, 451):
+                    if not is_detail:
+                        self._record_provider_event(f"jina:{resp.status_code}")
                     # On shared Render NAT IPs, Jina's 60s window may transiently trip; cooldown briefly
                     self._mark_provider_cooldown("jina", 45.0)
                     return None
+                else:
+                    if not is_detail:
+                        self._record_provider_event(f"jina:{resp.status_code}")
+                    if resp.status_code in (401, 402, 403):
+                        self._mark_provider_cooldown("jina", 120.0)
+                        return None
             except Exception as exc:
+                if not is_detail:
+                    self._record_provider_event(f"jina:{type(exc).__name__}")
                 logger.debug("[StreetEasy] r.jina.ai attempt %d error on %s: %s", idx + 1, target_se_url, exc)
             if idx + 1 < len(attempts):
                 await asyncio.sleep(1.5)
@@ -446,9 +469,11 @@ class StreetEasyUESScraper(BaseScraper):
         return parse_streeteasy_detail_markdown(body)
 
     async def _fetch_via_microlink_html(
-        self, client: httpx.AsyncClient, target_se_url: str
+        self, client: httpx.AsyncClient, target_se_url: str, record_diag: bool = True
     ) -> str | None:
         if not self._is_provider_available("microlink"):
+            if record_diag:
+                self._record_provider_event("microlink:cooldown")
             return None
 
         try:
@@ -470,16 +495,27 @@ class StreetEasyUESScraper(BaseScraper):
                     and "Access to this page has been denied" not in main_html
                 ):
                     return main_html
+                if record_diag:
+                    self._record_provider_event("microlink:empty")
             elif resp.status_code == 429:
+                if record_diag:
+                    self._record_provider_event("microlink:429")
                 self._mark_provider_cooldown("microlink", 1800.0)
+            else:
+                if record_diag:
+                    self._record_provider_event(f"microlink:{resp.status_code}")
         except Exception as exc:
+            if record_diag:
+                self._record_provider_event(f"microlink:{type(exc).__name__}")
             logger.debug("[StreetEasy] Microlink error on %s: %s", target_se_url, exc)
         return None
 
     async def _fetch_via_markdown_new(
-        self, client: httpx.AsyncClient, target_se_url: str
+        self, client: httpx.AsyncClient, target_se_url: str, record_diag: bool = True
     ) -> str | None:
         if not self._is_provider_available("markdown_new"):
+            if record_diag:
+                self._record_provider_event("markdown_new:cooldown")
             return None
 
         ua_headers = {
@@ -500,10 +536,18 @@ class StreetEasyUESScraper(BaseScraper):
                 md_text = str(resp.json().get("content") or "") if "application/json" in ct else resp.text
                 if len(md_text) > 1200 and "Access to this page has been denied" not in md_text:
                     return md_text
-            elif resp.status_code == 429:
-                self._mark_provider_cooldown("markdown_new", 1800.0)
+            elif resp.status_code in (403, 429):
+                if record_diag:
+                    self._record_provider_event(f"markdown_new:{resp.status_code}")
+                cooldown_secs = 3600.0 if resp.status_code == 403 else 1800.0
+                self._mark_provider_cooldown("markdown_new", cooldown_secs)
                 return None
+            else:
+                if record_diag:
+                    self._record_provider_event(f"markdown_new:{resp.status_code}")
         except Exception as exc:
+            if record_diag:
+                self._record_provider_event(f"markdown_new:{type(exc).__name__}")
             logger.debug("[StreetEasy] markdown.new POST error on %s: %s", target_se_url, exc)
 
         if "?" not in target_se_url and self._is_provider_available("markdown_new"):
@@ -520,8 +564,11 @@ class StreetEasyUESScraper(BaseScraper):
                     and "Access to this page has been denied" not in resp_get.text
                 ):
                     return resp_get.text
-                if resp_get.status_code == 429:
-                    self._mark_provider_cooldown("markdown_new", 1800.0)
+                if resp_get.status_code in (403, 429):
+                    if record_diag:
+                        self._record_provider_event(f"markdown_new:{resp_get.status_code}")
+                    cooldown_secs = 3600.0 if resp_get.status_code == 403 else 1800.0
+                    self._mark_provider_cooldown("markdown_new", cooldown_secs)
             except Exception as exc:
                 logger.debug("[StreetEasy] markdown.new GET error on %s: %s", target_se_url, exc)
 
@@ -532,9 +579,9 @@ class StreetEasyUESScraper(BaseScraper):
     ) -> tuple[list[Listing], int | None, bool]:
         """
         Fetch and parse a single StreetEasy search page across 3 independent cloud providers:
-        1. r.jina.ai (20 RPM rolling window, DOM <main> HTML via X-Return-Format: html)
+        1. r.jina.ai (20 RPM rolling window, or 500 RPM with free JINA_API_KEY; DOM <main> HTML)
         2. api.microlink.io (Vercel/Lambda headless browser DOM <main> HTML)
-        3. markdown.new (Cloudflare Browser Rendering)
+        3. markdown.new (Cloudflare Browser Rendering fallback)
         Returns (listings, total_expected, fetched_ok).
         """
         se_url = self._build_raw_streeteasy_search_url(page=page)
@@ -544,34 +591,47 @@ class StreetEasyUESScraper(BaseScraper):
         if jina_body:
             items, tot = self._parse_jina_search_payload(jina_body)
             if items:
+                self._record_provider_event(f"jina:ok({len(items)})")
                 return items, tot, True
+            self._record_provider_event("jina:0parsed")
 
         # 2. Try api.microlink.io DOM <main> HTML
-        html_ml = await self._fetch_via_microlink_html(client, se_url)
+        html_ml = await self._fetch_via_microlink_html(client, se_url, record_diag=True)
         if html_ml:
             items, tot = self.parse_microlink_search_html(html_ml)
             if items:
+                self._record_provider_event(f"microlink:ok({len(items)})")
                 return items, tot, True
+            self._record_provider_event("microlink:0parsed")
 
         # 3. Try markdown.new
-        md_new = await self._fetch_via_markdown_new(client, se_url)
+        md_new = await self._fetch_via_markdown_new(client, se_url, record_diag=True)
         if md_new:
             items, tot = self.parse_jina_markdown(md_new)
             if items:
+                self._record_provider_event(f"markdown_new:ok({len(items)})")
                 return items, tot, True
+            self._record_provider_event("markdown_new:0parsed")
 
-        # 4. Last-resort retry on r.jina.ai after waiting 12s for shared-IP 60s window reset
+        # 4. Last-resort retry on r.jina.ai after waiting 25s for shared-IP 60s window reset
         if page == 1:
-            logger.info("[StreetEasy] Waiting 12s for Jina shared-IP window reset on page 1...")
-            await asyncio.sleep(12.0)
+            logger.info("[StreetEasy] Waiting 25s for Jina shared-IP window reset on page 1...")
+            await asyncio.sleep(25.0)
             self._provider_cooldowns.pop("jina", None)
             jina_retry = await self._fetch_via_jina(client, se_url, is_detail=False)
             if jina_retry:
                 items, tot = self._parse_jina_search_payload(jina_retry)
                 if items:
+                    self._record_provider_event(f"jina_retry:ok({len(items)})")
                     return items, tot, True
+                self._record_provider_event("jina_retry:0parsed")
 
-        logger.warning("[StreetEasy] All 3 providers failed on search page %d (%s)", page, se_url)
+        logger.warning(
+            "[StreetEasy] All providers failed on search page %d (%s) [trace: %s]",
+            page,
+            se_url,
+            self.last_provider_trace,
+        )
         return [], None, False
 
     async def enrich_and_verify_listing(
@@ -593,20 +653,24 @@ class StreetEasyUESScraper(BaseScraper):
         try:
             parsed: dict[str, Any] | None = None
 
-            # Try markdown.new first if not rate-limited, then Microlink DOM, then Jina DOM HTML
-            md_detail = await self._fetch_via_markdown_new(http_client, listing.url)
-            if md_detail:
-                parsed = parse_streeteasy_detail_markdown(md_detail)
+            # Try Jina DOM HTML first, then Microlink DOM, then markdown.new fallback
+            jina_body = await self._fetch_via_jina(http_client, listing.url, is_detail=True)
+            if jina_body:
+                parsed = self._parse_jina_detail_payload(jina_body)
 
             if not parsed or not parsed.get("reachable"):
-                ml_html = await self._fetch_via_microlink_html(http_client, listing.url)
+                ml_html = await self._fetch_via_microlink_html(
+                    http_client, listing.url, record_diag=False
+                )
                 if ml_html:
                     parsed = parse_microlink_detail_html(ml_html)
 
             if not parsed or not parsed.get("reachable"):
-                jina_body = await self._fetch_via_jina(http_client, listing.url, is_detail=True)
-                if jina_body:
-                    parsed = self._parse_jina_detail_payload(jina_body)
+                md_detail = await self._fetch_via_markdown_new(
+                    http_client, listing.url, record_diag=False
+                )
+                if md_detail:
+                    parsed = parse_streeteasy_detail_markdown(md_detail)
 
             if not parsed or not parsed.get("reachable"):
                 # Listing was just discovered on StreetEasy's live search page; keep search-card data
@@ -658,13 +722,14 @@ class StreetEasyUESScraper(BaseScraper):
         discovered: dict[str, Listing] = {}
         total_expected: int | None = None
         consecutive_failures = 0
+        self._last_provider_events = []
 
         async with httpx.AsyncClient(
             timeout=self.timeout_seconds, follow_redirects=True
         ) as client:
             for page in range(1, self.max_pages + 1):
                 if page > 1:
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(1.8)
                 page_listings, page_total, ok = await self._fetch_search_page_listings(
                     client, page=page
                 )

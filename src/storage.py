@@ -601,15 +601,20 @@ class SupabaseStorage(StorageBackend):
     def get_seen_identifiers(self) -> tuple[set[str], set[str]]:
         resp = self._client.get(
             f"{self.rest_url}/listings",
-            params={"select": "listing_id,address,unit,url", "limit": "2000"},
+            params={
+                "select": "listing_id,address,unit,url",
+                "listing_id": f"neq.{SYSTEM_CRITERIA_ROW_ID}",
+                "limit": "2000",
+            },
         )
         resp.raise_for_status()
         seen_ids: set[str] = set()
         seen_addr_keys: set[str] = set()
         for row in resp.json():
             lid = str(row.get("listing_id") or "")
-            if lid:
-                seen_ids.add(lid)
+            if not lid or lid == SYSTEM_CRITERIA_ROW_ID:
+                continue
+            seen_ids.add(lid)
             key = canonicalize_nyc_address_key(
                 str(row.get("address") or ""),
                 str(row.get("unit") or ""),
@@ -622,7 +627,10 @@ class SupabaseStorage(StorageBackend):
     def purge_non_streeteasy_listings(self) -> int:
         resp = self._client.delete(
             f"{self.rest_url}/listings",
-            params={"source": "neq.StreetEasy"},
+            params={
+                "source": "neq.StreetEasy",
+                "listing_id": f"neq.{SYSTEM_CRITERIA_ROW_ID}",
+            },
         )
         resp.raise_for_status()
         deleted = resp.json() if resp.content else []
@@ -639,7 +647,7 @@ class SupabaseStorage(StorageBackend):
     def purge_all_listings_for_recalibration(self) -> int:
         resp = self._client.delete(
             f"{self.rest_url}/listings",
-            params={"listing_id": "neq.__keep_none__"},
+            params={"listing_id": f"neq.{SYSTEM_CRITERIA_ROW_ID}"},
         )
         resp.raise_for_status()
         deleted = resp.json() if resp.content else []
@@ -722,6 +730,8 @@ class SupabaseStorage(StorageBackend):
         )
 
     def get_evaluated_listing(self, listing_id: str) -> EvaluatedListing | None:
+        if listing_id == SYSTEM_CRITERIA_ROW_ID:
+            return None
         resp = self._client.get(
             f"{self.rest_url}/listings",
             params={"listing_id": f"eq.{listing_id}", "select": "*"},
@@ -779,6 +789,45 @@ class SupabaseStorage(StorageBackend):
             raise last_exc
         return self.default_criteria
 
+    def _ensure_system_criteria_parent_listing(self, now: str) -> None:
+        """
+        Seed a hidden sentinel parent row in `public.listings` so older Supabase deployments
+        that still carry the legacy `feedback_memory.listing_id -> listings(listing_id)` FK
+        can persist the system SearchCriteriaProfile row without hitting 409 Conflict.
+        """
+        sentinel_payload = {
+            "listing_id": SYSTEM_CRITERIA_ROW_ID,
+            "source": "__system__",
+            "url": "https://streeteasy.com",
+            "address": "__system__",
+            "unit": "",
+            "neighborhood": "__system__",
+            "price": 0,
+            "bedrooms": 0,
+            "bathrooms": 0,
+            "overall_score": 0,
+            "light_score": 0,
+            "kitchen_layout_score": 0,
+            "has_open_island_or_breakfast_bar": False,
+            "has_high_natural_light": False,
+            "disqualifiers_detected": [],
+            "evaluation_json": {},
+            "alerted": False,
+            "first_seen_at": now,
+            "evaluated_at": now,
+        }
+        upsert_headers = {
+            **self.headers,
+            "Prefer": "resolution=merge-duplicates,return=representation",
+        }
+        resp = self._client.post(
+            f"{self.rest_url}/listings",
+            headers=upsert_headers,
+            params={"on_conflict": "listing_id"},
+            json=sentinel_payload,
+        )
+        resp.raise_for_status()
+
     def save_criteria_profile(self, profile: SearchCriteriaProfile) -> SearchCriteriaProfile:
         profile.updated_at = utc_now_iso()
         now = profile.updated_at
@@ -796,20 +845,52 @@ class SupabaseStorage(StorageBackend):
                 json={"listing_snapshot": snapshot_data, "updated_at": now},
             )
             resp.raise_for_status()
-        else:
-            resp = self._client.post(
-                f"{self.rest_url}/feedback_memory",
-                json={
-                    "listing_id": SYSTEM_CRITERIA_ROW_ID,
-                    "vote": "YES",
-                    "reason": "System SearchCriteriaProfile",
-                    "feedback_source": "inline_button",
-                    "listing_snapshot": snapshot_data,
-                    "created_at": now,
-                    "updated_at": now,
-                },
-            )
-            resp.raise_for_status()
+            return profile
+
+        insert_payload = {
+            "listing_id": SYSTEM_CRITERIA_ROW_ID,
+            "vote": "YES",
+            "reason": "System SearchCriteriaProfile",
+            "feedback_source": "inline_button",
+            "listing_snapshot": snapshot_data,
+            "created_at": now,
+            "updated_at": now,
+        }
+        upsert_headers = {
+            **self.headers,
+            "Prefer": "resolution=merge-duplicates,return=representation",
+        }
+        resp = self._client.post(
+            f"{self.rest_url}/feedback_memory",
+            headers=upsert_headers,
+            params={"on_conflict": "listing_id"},
+            json=insert_payload,
+        )
+        if resp.status_code == 409:
+            body_text = (resp.text or "")[:300]
+            body_lower = body_text.lower()
+            if "23505" in body_lower or "duplicate" in body_lower:
+                logger.info(
+                    "Criteria profile row already existed on insert (409 duplicate); updating via PATCH."
+                )
+                resp = self._client.patch(
+                    f"{self.rest_url}/feedback_memory",
+                    params={"listing_id": f"eq.{SYSTEM_CRITERIA_ROW_ID}"},
+                    json={"listing_snapshot": snapshot_data, "updated_at": now},
+                )
+            else:
+                logger.warning(
+                    "Supabase feedback_memory insert returned 409 (%s); ensuring sentinel parent row in listings and retrying.",
+                    body_text,
+                )
+                self._ensure_system_criteria_parent_listing(now)
+                resp = self._client.post(
+                    f"{self.rest_url}/feedback_memory",
+                    headers=upsert_headers,
+                    params={"on_conflict": "listing_id"},
+                    json=insert_payload,
+                )
+        resp.raise_for_status()
         return profile
 
     def record_feedback(
@@ -866,7 +947,16 @@ class SupabaseStorage(StorageBackend):
             "created_at": now,
             "updated_at": now,
         }
-        resp = self._client.post(f"{self.rest_url}/feedback_memory", json=insert_payload)
+        upsert_headers = {
+            **self.headers,
+            "Prefer": "resolution=merge-duplicates,return=representation",
+        }
+        resp = self._client.post(
+            f"{self.rest_url}/feedback_memory",
+            headers=upsert_headers,
+            params={"on_conflict": "listing_id"},
+            json=insert_payload,
+        )
         resp.raise_for_status()
         created_row = resp.json()[0]
         return FeedbackEntry(
@@ -954,10 +1044,16 @@ class SupabaseStorage(StorageBackend):
 
     def get_stats(self) -> dict[str, int]:
         listings_resp = self._client.get(
-            f"{self.rest_url}/listings", params={"select": "listing_id,alerted"}
+            f"{self.rest_url}/listings",
+            params={
+                "select": "listing_id,alerted",
+                "listing_id": f"neq.{SYSTEM_CRITERIA_ROW_ID}",
+            },
         )
         listings_resp.raise_for_status()
-        listings_rows = listings_resp.json()
+        listings_rows = [
+            r for r in listings_resp.json() if r.get("listing_id") != SYSTEM_CRITERIA_ROW_ID
+        ]
 
         fb_resp = self._client.get(
             f"{self.rest_url}/feedback_memory",

@@ -40,6 +40,13 @@ FAILURE_ALERT_THRESHOLD = 2
 FAILURE_ALERT_COOLDOWN_HOURS = 12
 
 
+def _format_error_code(exc: Exception) -> str:
+    """Return a compact, safe error code (including HTTP status when available) for /healthz."""
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return f"HTTPStatusError:{exc.response.status_code}"
+    return type(exc).__name__
+
+
 def _calibration_candidate_priority(listing: Listing) -> tuple[int, ...]:
     """
     Pre-rank Stage-1 qualifying StreetEasy listings before detail enrichment & Gemini Vision
@@ -146,7 +153,7 @@ class UESRentalAgentRunner:
         stop_if_seen_addr_keys: set[str] | None = None,
     ) -> list[Listing]:
         """Sync live criteria into StreetEasy scraper, fetch active listings, and deduplicate."""
-        criteria = self.storage.get_criteria_profile()
+        criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
         tasks = []
         for scraper in self.scrapers:
             if isinstance(scraper, StreetEasyUESScraper):
@@ -219,7 +226,7 @@ class UESRentalAgentRunner:
            for [ YES 👍 ] / [ NO 👎 ] calibration rating, then switches to New-Listings-Only mode.
         """
         async with self._scan_lock:
-            criteria = self.storage.get_criteria_profile()
+            criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
             batch_limit = limit or criteria.calibration_batch_size
 
             if not dry_run:
@@ -249,14 +256,16 @@ class UESRentalAgentRunner:
                 }
 
             # Remove only non-StreetEasy / mock rows while preserving all existing StreetEasy seen records.
-            purged = self.storage.purge_non_streeteasy_listings()
+            purged = await asyncio.to_thread(self.storage.purge_non_streeteasy_listings)
             if purged > 0:
                 logger.info(
                     "Purged %d non-StreetEasy/mock listing rows prior to calibration.",
                     purged,
                 )
 
-            seen_ids, seen_addr_keys = self.storage.get_seen_identifiers()
+            seen_ids, seen_addr_keys = await asyncio.to_thread(
+                self.storage.get_seen_identifiers
+            )
             newly_evaluated = 0
             baselined_count = 0
 
@@ -277,7 +286,9 @@ class UESRentalAgentRunner:
                     criteria=criteria,
                 )
                 if not verdict.passed:
-                    self.storage.save_baseline_seen_listing(listing, verdict.reason)
+                    await asyncio.to_thread(
+                        self.storage.save_baseline_seen_listing, listing, verdict.reason
+                    )
                     baselined_count += 1
                     continue
 
@@ -291,7 +302,8 @@ class UESRentalAgentRunner:
             overflow_candidates = stage1_passed[eval_cap:]
 
             for overflow_listing in overflow_candidates:
-                self.storage.save_baseline_seen_listing(
+                await asyncio.to_thread(
+                    self.storage.save_baseline_seen_listing,
                     overflow_listing,
                     "Baselined active StreetEasy inventory during initial calibration",
                 )
@@ -320,12 +332,16 @@ class UESRentalAgentRunner:
                     continue
                 listing, evaluation = pair
                 newly_evaluated += 1
-                self.storage.save_evaluated_listing(
-                    EvaluatedListing(listing=listing, evaluation=evaluation, alerted=False)
+                await asyncio.to_thread(
+                    self.storage.save_evaluated_listing,
+                    EvaluatedListing(listing=listing, evaluation=evaluation, alerted=False),
                 )
 
-            all_evaluated = self.storage.get_top_evaluated_listings(limit=80)
-            voted_ids = {f.listing_id for f in self.storage.get_all_feedback(limit=200)}
+            all_evaluated = await asyncio.to_thread(
+                self.storage.get_top_evaluated_listings, 80
+            )
+            feedback_rows = await asyncio.to_thread(self.storage.get_all_feedback, 200)
+            voted_ids = {f.listing_id for f in feedback_rows}
             unalerted_pool = [
                 item
                 for item in all_evaluated
@@ -354,7 +370,9 @@ class UESRentalAgentRunner:
             sent_count = 0
             for rank_idx, evaluated_record in enumerate(calibration_batch, start=1):
                 if dry_run:
-                    self.storage.mark_listing_alerted(evaluated_record.listing.listing_id)
+                    await asyncio.to_thread(
+                        self.storage.mark_listing_alerted, evaluated_record.listing.listing_id
+                    )
                     sent_count += 1
                 else:
                     await self.bot.send_high_conviction_alert(
@@ -366,11 +384,11 @@ class UESRentalAgentRunner:
                     sent_count += 1
 
             if sent_count > 0:
-                latest_criteria = self.storage.get_criteria_profile()
+                latest_criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
                 latest_criteria.calibration_completed = True
                 latest_criteria.streeteasy_calibration_v2_completed = True
                 latest_criteria.streeteasy_calibration_v3_completed = True
-                self.storage.save_criteria_profile(latest_criteria)
+                await asyncio.to_thread(self.storage.save_criteria_profile, latest_criteria)
 
             total_seen_now = len(seen_ids)
             if not dry_run:
@@ -418,8 +436,10 @@ class UESRentalAgentRunner:
         """
         async with self._scan_lock:
             report = ScanCycleReport()
-            criteria = self.storage.get_criteria_profile()
-            seen_ids, seen_addr_keys = self.storage.get_seen_identifiers()
+            criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
+            seen_ids, seen_addr_keys = await asyncio.to_thread(
+                self.storage.get_seen_identifiers
+            )
             candidates = await self.collect_candidates(
                 stop_if_seen_ids=seen_ids,
                 stop_if_seen_addr_keys=seen_addr_keys,
@@ -477,7 +497,9 @@ class UESRentalAgentRunner:
                     evaluation=evaluation,
                     alerted=False,
                 )
-                self.storage.save_evaluated_listing(evaluated_record)
+                await asyncio.to_thread(
+                    self.storage.save_evaluated_listing, evaluated_record
+                )
                 seen_ids.add(listing.listing_id)
                 if addr_key:
                     seen_addr_keys.add(addr_key)
@@ -595,7 +617,7 @@ class UESRentalAgentRunner:
         provider_trace = se_scraper.last_provider_trace if se_scraper else ""
         self._last_provider_trace = provider_trace
 
-        criteria = self.storage.get_criteria_profile()
+        criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
         criteria.last_scan_at = now_iso
         criteria.last_scan_scraped = report.scraped_count
         criteria.last_scan_new_evaluated = report.gemini_evaluated_count
@@ -656,7 +678,7 @@ class UESRentalAgentRunner:
                     should_send_failure_alert = True
 
         try:
-            self.storage.save_criteria_profile(criteria)
+            await asyncio.to_thread(self.storage.save_criteria_profile, criteria)
         except Exception as exc:
             logger.warning("Could not persist scan telemetry to storage: %s", exc)
 
@@ -707,7 +729,7 @@ class UESRentalAgentRunner:
         persisted = False
 
         try:
-            criteria = self.storage.get_criteria_profile()
+            criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
             criteria.last_scan_at = now_iso
             criteria.last_scan_scraped = 0
             criteria.last_scan_new_evaluated = 0
@@ -734,7 +756,7 @@ class UESRentalAgentRunner:
                     self._last_failure_alert_mono = time.monotonic()
                     should_alert = True
 
-            self.storage.save_criteria_profile(criteria)
+            await asyncio.to_thread(self.storage.save_criteria_profile, criteria)
             persisted = True
         except Exception as exc:
             logger.warning("Could not persist scan exception telemetry: %s", exc)
@@ -854,23 +876,24 @@ class UESRentalAgentRunner:
             except NotImplementedError:
                 pass
 
-        try:
-            initial_criteria = self.storage.get_criteria_profile()
-            self._last_scan_at = initial_criteria.last_scan_at
-            self._last_scan_scraped = initial_criteria.last_scan_scraped
-            self._consecutive_failed_scans = initial_criteria.consecutive_failed_scans
-        except Exception as exc:
-            logger.debug("Could not preload scan telemetry at startup: %s", exc)
-
         health_server: asyncio.AbstractServer | None = None
         port_str = os.getenv("PORT", "").strip()
         if port_str.isdigit():
-            bind_host = os.getenv("HEALTH_BIND_HOST", "127.0.0.1").strip()
+            default_host = "0.0.0.0" if os.getenv("RENDER") else "127.0.0.1"
+            bind_host = os.getenv("HEALTH_BIND_HOST", "").strip() or default_host
             port = int(port_str)
             health_server = await asyncio.start_server(
                 self._handle_health_client, host=bind_host, port=port
             )
             logger.info("Started health-check HTTP server on %s:%d/healthz", bind_host, port)
+
+        try:
+            initial_criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
+            self._last_scan_at = initial_criteria.last_scan_at
+            self._last_scan_scraped = initial_criteria.last_scan_scraped
+            self._consecutive_failed_scans = initial_criteria.consecutive_failed_scans
+        except Exception as exc:
+            logger.debug("Could not preload scan telemetry at startup: %s", exc)
 
         if self.bot.app is not None:
             logger.info("Starting Telegram Bot polling for inline feedback & training loop...")
@@ -898,13 +921,15 @@ class UESRentalAgentRunner:
         try:
             while not self._stop_event.is_set():
                 try:
-                    criteria = self.storage.get_criteria_profile()
+                    criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
                     is_calibrated = bool(
                         criteria.calibration_completed
                         and criteria.streeteasy_calibration_v3_completed
                     )
                     if not is_calibrated:
-                        existing_seen_ids, _ = self.storage.get_seen_identifiers()
+                        existing_seen_ids, _ = await asyncio.to_thread(
+                            self.storage.get_seen_identifiers
+                        )
                         if len(existing_seen_ids) >= 5:
                             logger.info(
                                 "Found %d existing seen apartments in storage — locking New-Listings-Only mode without re-sending calibration.",
@@ -913,7 +938,15 @@ class UESRentalAgentRunner:
                             criteria.calibration_completed = True
                             criteria.streeteasy_calibration_v2_completed = True
                             criteria.streeteasy_calibration_v3_completed = True
-                            self.storage.save_criteria_profile(criteria)
+                            try:
+                                await asyncio.to_thread(
+                                    self.storage.save_criteria_profile, criteria
+                                )
+                            except Exception as save_exc:
+                                logger.warning(
+                                    "Could not persist calibration lock to storage (%s); continuing scan.",
+                                    save_exc,
+                                )
                             await self.run_scan_cycle(is_automatic=True)
                         else:
                             logger.info(
@@ -927,7 +960,7 @@ class UESRentalAgentRunner:
                     logger.error("Error in scan/calibration cycle: %s", exc, exc_info=True)
                     await self._record_scan_exception(
                         "Scheduled scan encountered a temporary network or storage error",
-                        error_code=type(exc).__name__,
+                        error_code=_format_error_code(exc),
                         is_automatic=True,
                     )
 

@@ -974,6 +974,173 @@ async def test_outage_alert_fires_even_when_storage_is_unreachable(tmp_path: Pat
     assert len(sent_alerts) == 1
 
 
+def test_supabase_save_criteria_profile_recovers_from_409_legacy_fk_and_hides_sentinel() -> None:
+    import httpx
+    from src.storage import SYSTEM_CRITERIA_ROW_ID, SupabaseStorage
+
+    storage = SupabaseStorage("https://example.supabase.co", "test-service-key")
+    calls: list[tuple[str, str, dict[str, object]]] = []
+    has_sentinel_listing = {"present": False}
+
+    class FakePostgREST:
+        def get(self, url: str, **kwargs: object) -> httpx.Response:
+            calls.append(("GET", url, dict(kwargs)))
+            req = httpx.Request("GET", url)
+            if url.endswith("/feedback_memory"):
+                return httpx.Response(200, json=[], request=req)
+            if url.endswith("/listings"):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "listing_id": SYSTEM_CRITERIA_ROW_ID,
+                            "address": "__system__",
+                            "unit": "",
+                            "url": "https://streeteasy.com",
+                            "alerted": False,
+                        },
+                        {
+                            "listing_id": "se:real-1",
+                            "address": "1185 Park Avenue",
+                            "unit": "15B",
+                            "url": "https://streeteasy.com/building/1185-park-avenue/15b",
+                            "alerted": True,
+                        },
+                    ],
+                    request=req,
+                )
+            return httpx.Response(200, json=[], request=req)
+
+        def post(self, url: str, **kwargs: object) -> httpx.Response:
+            calls.append(("POST", url, dict(kwargs)))
+            req = httpx.Request("POST", url)
+            if url.endswith("/feedback_memory") and not has_sentinel_listing["present"]:
+                return httpx.Response(
+                    409,
+                    text='{"code":"23503","message":"insert or update on table feedback_memory violates foreign key constraint feedback_memory_listing_id_fkey"}',
+                    request=req,
+                )
+            if url.endswith("/listings"):
+                has_sentinel_listing["present"] = True
+                return httpx.Response(201, json=[kwargs.get("json")], request=req)
+            return httpx.Response(201, json=[kwargs.get("json")], request=req)
+
+        def patch(self, url: str, **kwargs: object) -> httpx.Response:
+            calls.append(("PATCH", url, dict(kwargs)))
+            return httpx.Response(200, json=[kwargs.get("json")], request=httpx.Request("PATCH", url))
+
+        def delete(self, url: str, **kwargs: object) -> httpx.Response:
+            calls.append(("DELETE", url, dict(kwargs)))
+            return httpx.Response(200, json=[], request=httpx.Request("DELETE", url))
+
+    storage._client = FakePostgREST()  # type: ignore[assignment]
+
+    profile = SearchCriteriaProfile(calibration_completed=True)
+    saved = storage.save_criteria_profile(profile)
+    assert saved.calibration_completed is True
+    assert has_sentinel_listing["present"] is True
+
+    # Sentinel row must be excluded from seen IDs, stats, and purge queries
+    seen_ids, _ = storage.get_seen_identifiers()
+    assert SYSTEM_CRITERIA_ROW_ID not in seen_ids
+    assert seen_ids == {"se:real-1"}
+
+    stats = storage.get_stats()
+    assert stats["total_evaluated"] == 1
+    assert stats["total_alerted"] == 1
+
+    storage.purge_non_streeteasy_listings()
+    storage.purge_all_listings_for_recalibration()
+    delete_params = [c[2].get("params") for c in calls if c[0] == "DELETE"]
+    assert any(
+        isinstance(p, dict) and p.get("listing_id") == f"neq.{SYSTEM_CRITERIA_ROW_ID}"
+        for p in delete_params
+    )
+
+
+def test_supabase_save_criteria_profile_recovers_from_409_duplicate_race() -> None:
+    import httpx
+    from src.storage import SupabaseStorage
+
+    storage = SupabaseStorage("https://example.supabase.co", "test-service-key")
+    methods: list[str] = []
+
+    class FakeRaceClient:
+        def get(self, url: str, **kwargs: object) -> httpx.Response:
+            methods.append("GET")
+            return httpx.Response(200, json=[], request=httpx.Request("GET", url))
+
+        def post(self, url: str, **kwargs: object) -> httpx.Response:
+            methods.append("POST")
+            return httpx.Response(
+                409,
+                text='{"code":"23505","message":"duplicate key value violates unique constraint"}',
+                request=httpx.Request("POST", url),
+            )
+
+        def patch(self, url: str, **kwargs: object) -> httpx.Response:
+            methods.append("PATCH")
+            return httpx.Response(200, json=[{}], request=httpx.Request("PATCH", url))
+
+    storage._client = FakeRaceClient()  # type: ignore[assignment]
+    storage.save_criteria_profile(SearchCriteriaProfile(calibration_completed=True))
+    assert methods == ["GET", "POST", "PATCH"]
+
+
+@pytest.mark.asyncio
+async def test_healthz_binds_before_slow_storage_and_formats_http_error_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import socket
+    import time as time_mod
+    import httpx
+    from src.runner import _format_error_code
+
+    req = httpx.Request("POST", "https://example.supabase.co/rest/v1/feedback_memory")
+    resp = httpx.Response(409, request=req)
+    assert _format_error_code(httpx.HTTPStatusError("conflict", request=req, response=resp)) == "HTTPStatusError:409"
+    assert _format_error_code(RuntimeError("boom")) == "RuntimeError"
+
+    # Find an ephemeral port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    monkeypatch.setenv("PORT", str(free_port))
+    monkeypatch.setenv("HEALTH_BIND_HOST", "127.0.0.1")
+
+    config = make_test_config(tmp_path)
+    storage = LocalJSONStorage(config.local_storage_path)
+    runner = UESRentalAgentRunner(config=config, storage=storage, scrapers=[MockUESScraper()])
+
+    storage_started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def slow_get_profile() -> SearchCriteriaProfile:
+        loop.call_soon_threadsafe(storage_started.set)
+        time_mod.sleep(0.35)
+        return SearchCriteriaProfile(
+            calibration_completed=True,
+            streeteasy_calibration_v3_completed=True,
+        )
+
+    runner.storage.get_criteria_profile = slow_get_profile  # type: ignore[method-assign]
+
+    task = asyncio.create_task(runner.run_forever())
+    try:
+        await asyncio.wait_for(storage_started.wait(), timeout=2.0)
+        # While storage.get_criteria_profile is still sleeping in a worker thread,
+        # /healthz must ALREADY be listening and return 200 OK immediately.
+        async with httpx.AsyncClient(timeout=1.0) as client:
+            health_resp = await client.get(f"http://127.0.0.1:{free_port}/healthz")
+        assert health_resp.status_code == 200
+        assert health_resp.json()["status"] == "ok"
+    finally:
+        runner.request_shutdown()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
 
 
 

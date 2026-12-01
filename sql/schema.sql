@@ -67,3 +67,7 @@ CREATE TABLE IF NOT EXISTS public.pending_feedback_prompts (
 ALTER TABLE public.listings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.feedback_memory ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.pending_feedback_prompts ENABLE ROW LEVEL SECURITY;
+
+-- Idempotent migration for older deployments that had a foreign key to listings(listing_id)
+ALTER TABLE public.feedback_memory DROP CONSTRAINT IF EXISTS feedback_memory_listing_id_fkey;
+ALTER TABLE public.pending_feedback_prompts DROP CONSTRAINT IF EXISTS pending_feedback_prompts_listing_id_fkey;

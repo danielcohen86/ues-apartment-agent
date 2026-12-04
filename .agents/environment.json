@@ -1,0 +1,3 @@
+{
+  "install": "(test -x .venv/bin/python || python3 -m venv .venv) && .venv/bin/pip install --no-input --upgrade pip && .venv/bin/pip install --no-input -r requirements.txt && (sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true) && VENV_PATH_LINE=\"export PATH=\\\"$PWD/.venv/bin:\\$PATH\\\"\" && (grep -qxF \"$VENV_PATH_LINE\" ~/.bashrc 2>/dev/null || echo \"$VENV_PATH_LINE\" >> ~/.bashrc)"
+}

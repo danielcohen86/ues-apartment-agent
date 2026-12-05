@@ -1141,6 +1141,98 @@ async def test_healthz_binds_before_slow_storage_and_formats_http_error_code(
         await asyncio.wait_for(task, timeout=5.0)
 
 
+@pytest.mark.asyncio
+async def test_threaded_health_server_responds_even_when_event_loop_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import threading
+    import time as time_mod
+    import httpx
+    from src.health import HealthCheckServer
+
+    server = HealthCheckServer(host="127.0.0.1", port=0)
+    server.start()
+    base_url = f"http://127.0.0.1:{server.port}"
+    try:
+        # Verify GET, HEAD, 404, 405, and security headers
+        async with httpx.AsyncClient(base_url=base_url, timeout=2.0) as client:
+            r_get = await client.get("/healthz")
+            assert r_get.status_code == 200
+            body = r_get.json()
+            assert body["status"] == "ok"
+            assert body["startup_stage"] == "booting"
+            assert isinstance(body["uptime_seconds"], int)
+            assert r_get.headers["x-content-type-options"] == "nosniff"
+            assert r_get.headers["x-frame-options"] == "DENY"
+            assert r_get.headers["cache-control"] == "no-store"
+
+            r_head = await client.head("/healthz")
+            assert r_head.status_code == 200
+            assert r_head.content == b""
+
+            r_404 = await client.get("/nope")
+            assert r_404.status_code == 404
+
+            r_405 = await client.post("/healthz")
+            assert r_405.status_code == 405
+            assert r_405.headers["allow"] == "GET, HEAD"
+
+        # Now deliberately freeze the main asyncio event loop and prove a concurrent
+        # client hitting /healthz STILL gets 200 OK well before the loop unblocks.
+        result: dict[str, object] = {}
+
+        def probe_from_external_client() -> None:
+            t0 = time_mod.perf_counter()
+            resp = httpx.get(f"{base_url}/healthz", timeout=1.0)
+            result["status"] = resp.status_code
+            result["elapsed"] = time_mod.perf_counter() - t0
+
+        probe_thread = threading.Thread(target=probe_from_external_client)
+        probe_thread.start()
+        time_mod.sleep(0.35)  # Intentionally block the asyncio event loop thread
+        probe_thread.join(timeout=2.0)
+
+        assert result.get("status") == 200
+        assert float(result.get("elapsed", 99.0)) < 0.25
+
+        # Verify runner reuses a pre-bound HealthCheckServer without rebinding PORT
+        monkeypatch.setenv("PORT", str(server.port))
+        monkeypatch.setenv("HEALTH_BIND_HOST", "127.0.0.1")
+        config = make_test_config(tmp_path)
+        storage = LocalJSONStorage(config.local_storage_path)
+        storage.save_criteria_profile(
+            SearchCriteriaProfile(
+                calibration_completed=True,
+                streeteasy_calibration_v3_completed=True,
+            )
+        )
+        runner = UESRentalAgentRunner(
+            config=config,
+            storage=storage,
+            scrapers=[MockUESScraper()],
+            health_server=server,
+        )
+        run_task = asyncio.create_task(runner.run_forever())
+        try:
+            deadline = time_mod.monotonic() + 3.0
+            payload: dict[str, object] = {}
+            while time_mod.monotonic() < deadline:
+                payload = server.get_payload()
+                if payload.get("startup_stage") == "running" and payload.get("last_scan_at"):
+                    break
+                await asyncio.sleep(0.05)
+
+            assert payload.get("startup_stage") == "running"
+            assert payload.get("last_scan_at") is not None
+            assert int(payload.get("last_scan_scraped", 0)) >= 1
+        finally:
+            runner.request_shutdown()
+            await asyncio.wait_for(run_task, timeout=5.0)
+    finally:
+        server.close()
+
+
 
 
 

@@ -23,6 +23,7 @@ from src.bot import (
 from src.config import AgentConfig
 from src.evaluator import GeminiListingEvaluator
 from src.filters import prefilter_listing
+from src.health import HealthCheckServer, start_health_server_from_env
 from src.models import EvaluatedListing, Listing
 from src.scrapers import (
     BaseScraper,
@@ -98,6 +99,7 @@ class UESRentalAgentRunner:
         config: AgentConfig,
         storage: StorageBackend | None = None,
         scrapers: list[BaseScraper] | None = None,
+        health_server: HealthCheckServer | None = None,
     ) -> None:
         self.config = config
         self.storage = storage or create_storage_backend(config)
@@ -118,6 +120,7 @@ class UESRentalAgentRunner:
             on_manual_scan=self._manual_scan_From_telegram,
             on_calibrate=self._calibrate_from_telegram,
         )
+        self._health_server = health_server
         self._scan_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._last_scan_at: str | None = None
@@ -126,6 +129,17 @@ class UESRentalAgentRunner:
         self._last_provider_trace: str = ""
         self._last_error_code: str = ""
         self._last_failure_alert_mono: float = 0.0
+
+    def _sync_health_state(self, startup_stage: str | None = None) -> None:
+        if self._health_server is not None:
+            self._health_server.update(
+                startup_stage=startup_stage,
+                last_scan_at=self._last_scan_at,
+                last_scan_scraped=self._last_scan_scraped,
+                consecutive_failed_scans=self._consecutive_failed_scans,
+                last_provider_trace=self._last_provider_trace,
+                last_error_code=self._last_error_code,
+            )
 
     def _get_live_streeteasy_scraper(self) -> StreetEasyUESScraper | None:
         for scraper in self.scrapers:
@@ -644,6 +658,7 @@ class UESRentalAgentRunner:
         self._last_scan_at = criteria.last_scan_at
         self._last_scan_scraped = criteria.last_scan_scraped
         self._consecutive_failed_scans = criteria.consecutive_failed_scans
+        self._sync_health_state()
 
         should_send_daily_digest = False
         should_send_failure_alert = False
@@ -723,6 +738,7 @@ class UESRentalAgentRunner:
         self._last_scan_scraped = 0
         self._consecutive_failed_scans += 1
         self._last_error_code = error_code or "ScanError"
+        self._sync_health_state()
 
         should_alert = False
         failure_count = self._consecutive_failed_scans
@@ -737,6 +753,7 @@ class UESRentalAgentRunner:
             criteria.consecutive_failed_scans += 1
             criteria.last_scan_error = safe_error_summary
             self._consecutive_failed_scans = criteria.consecutive_failed_scans
+            self._sync_health_state()
             failure_count = criteria.consecutive_failed_scans
 
             if is_automatic and criteria.consecutive_failed_scans >= FAILURE_ALERT_THRESHOLD:
@@ -797,7 +814,7 @@ class UESRentalAgentRunner:
             raw_target = parts[1] if len(parts) > 1 else "/"
             path = raw_target.split("?", 1)[0]
 
-            while True:
+            for _ in range(64):
                 line = await asyncio.wait_for(reader.readline(), timeout=5.0)
                 if not line or line in (b"\r\n", b"\n"):
                     break
@@ -867,7 +884,7 @@ class UESRentalAgentRunner:
     async def run_forever(self) -> None:
         """
         Start the Telegram Bot listener (for [ YES 👍 ] / [ NO 👎 ] + /actions + /criteria),
-        optional Render Free Tier health-check server, and periodic StreetEasy scraper loop.
+        optional Render Free Tier thread-isolated health-check server, and periodic StreetEasy scraper loop.
         """
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -876,28 +893,28 @@ class UESRentalAgentRunner:
             except NotImplementedError:
                 pass
 
-        health_server: asyncio.AbstractServer | None = None
-        port_str = os.getenv("PORT", "").strip()
-        if port_str.isdigit():
-            default_host = "0.0.0.0" if os.getenv("RENDER") else "127.0.0.1"
-            bind_host = os.getenv("HEALTH_BIND_HOST", "").strip() or default_host
-            port = int(port_str)
-            health_server = await asyncio.start_server(
-                self._handle_health_client, host=bind_host, port=port
-            )
-            logger.info("Started health-check HTTP server on %s:%d/healthz", bind_host, port)
+        owns_health_server = False
+        if self._health_server is None:
+            started_server = start_health_server_from_env()
+            if started_server is not None:
+                self._health_server = started_server
+                owns_health_server = True
+
+        self._sync_health_state(startup_stage="booting")
 
         try:
             initial_criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
             self._last_scan_at = initial_criteria.last_scan_at
             self._last_scan_scraped = initial_criteria.last_scan_scraped
             self._consecutive_failed_scans = initial_criteria.consecutive_failed_scans
+            self._sync_health_state()
         except Exception as exc:
             logger.debug("Could not preload scan telemetry at startup: %s", exc)
 
         if self.bot.app is not None:
             logger.info("Starting Telegram Bot polling for inline feedback & training loop...")
-            for tg_attempt in range(3):
+            tg_retry_delays = (5.0, 8.0, 10.0, 12.0)
+            for tg_attempt in range(len(tg_retry_delays) + 1):
                 try:
                     await self.bot.app.initialize()
                     await self.bot.register_bot_commands_menu()
@@ -907,16 +924,19 @@ class UESRentalAgentRunner:
                     break
                 except Exception as tg_exc:
                     logger.warning(
-                        "Telegram bot startup attempt %d/3 failed (%s); retrying...",
+                        "Telegram bot startup attempt %d/%d failed (%s); retrying...",
                         tg_attempt + 1,
+                        len(tg_retry_delays) + 1,
                         type(tg_exc).__name__,
                     )
-                    if tg_attempt < 2:
-                        await asyncio.sleep(5.0)
+                    if tg_attempt < len(tg_retry_delays):
+                        await asyncio.sleep(tg_retry_delays[tg_attempt])
         else:
             logger.warning(
                 "TELEGRAM_BOT_TOKEN not set; running in headless background scan mode."
             )
+
+        self._sync_health_state(startup_stage="running")
 
         try:
             while not self._stop_event.is_set():
@@ -982,12 +1002,16 @@ class UESRentalAgentRunner:
                 except asyncio.TimeoutError:
                     continue
         finally:
-            if health_server is not None:
-                health_server.close()
-                await health_server.wait_closed()
+            if owns_health_server and self._health_server is not None:
+                self._health_server.close()
+                self._health_server = None
             if self.bot.app is not None:
                 logger.info("Stopping Telegram Bot polling...")
-                if self.bot.app.updater and self.bot.app.updater.running:
-                    await self.bot.app.updater.stop()
-                await self.bot.app.stop()
-                await self.bot.app.shutdown()
+                try:
+                    if self.bot.app.updater and self.bot.app.updater.running:
+                        await self.bot.app.updater.stop()
+                    if self.bot.app.running:
+                        await self.bot.app.stop()
+                    await self.bot.app.shutdown()
+                except Exception as stop_exc:
+                    logger.debug("Ignoring Telegram shutdown error: %s", stop_exc)

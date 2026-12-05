@@ -22,9 +22,7 @@ import dataclasses
 import logging
 import sys
 
-from src.config import AgentConfig
-from src.runner import UESRentalAgentRunner
-from src.scrapers import MockUESScraper
+from src.health import HealthCheckServer, start_health_server_from_env
 
 
 def configure_logging(verbose: bool = False) -> None:
@@ -72,14 +70,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-async def async_main(args: argparse.Namespace) -> int:
-    configure_logging(verbose=args.verbose)
+async def async_main(
+    args: argparse.Namespace,
+    health_server: HealthCheckServer | None = None,
+) -> int:
+    from src.config import AgentConfig
+    from src.runner import UESRentalAgentRunner
+    from src.scrapers import MockUESScraper
+
     config = AgentConfig.from_env()
     if args.demo:
         config = dataclasses.replace(config, enable_demo_mode=True)
 
     scrapers = [MockUESScraper()] if config.enable_demo_mode else None
-    runner = UESRentalAgentRunner(config=config, scrapers=scrapers)
+    runner = UESRentalAgentRunner(
+        config=config,
+        scrapers=scrapers,
+        health_server=health_server,
+    )
 
     if args.show_memory:
         print(runner.storage.format_feedback_for_prompt())
@@ -95,10 +103,21 @@ async def async_main(args: argparse.Namespace) -> int:
 
 def main() -> None:
     args = parse_args()
+    configure_logging(verbose=args.verbose)
+
+    # Bind PORT immediately in daemon mode before importing google-genai / telegram / bs4
+    # so Render Free Tier cold starts pass port & /healthz checks within ~50ms.
+    health_server: HealthCheckServer | None = None
+    if not (args.once or args.dry_run or args.show_memory):
+        health_server = start_health_server_from_env()
+
     try:
-        exit_code = asyncio.run(async_main(args))
+        exit_code = asyncio.run(async_main(args, health_server=health_server))
     except KeyboardInterrupt:
         exit_code = 0
+    finally:
+        if health_server is not None:
+            health_server.close()
     sys.exit(exit_code)
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -446,8 +447,10 @@ class TelegramAgentBot:
             reply_markup=reply_markup,
             disable_web_page_preview=False,
         )
-        self.storage.mark_listing_alerted(
-            evaluated.listing.listing_id, telegram_message_id=msg.message_id
+        await asyncio.to_thread(
+            self.storage.mark_listing_alerted,
+            evaluated.listing.listing_id,
+            msg.message_id,
         )
         return msg.message_id
 
@@ -552,7 +555,7 @@ class TelegramAgentBot:
         """Handle /criteria command: show all active & learned criteria with 1-tap editor buttons."""
         if not self._is_authorized(update) or not update.effective_message:
             return
-        text, profile = self._format_criteria_html()
+        text, profile = await asyncio.to_thread(self._format_criteria_html)
         await update.effective_message.reply_text(
             text,
             parse_mode=ParseMode.HTML,
@@ -586,7 +589,7 @@ class TelegramAgentBot:
 
         key = args[0].strip().lower()
         val_raw = " ".join(args[1:]).strip()
-        profile = self.storage.get_criteria_profile()
+        profile = await asyncio.to_thread(self.storage.get_criteria_profile)
 
         try:
             if key in ("max_rent", "rent", "price", "max_price"):
@@ -618,8 +621,8 @@ class TelegramAgentBot:
             )
             return
 
-        self.storage.save_criteria_profile(profile)
-        text, updated_profile = self._format_criteria_html()
+        await asyncio.to_thread(self.storage.save_criteria_profile, profile)
+        text, updated_profile = await asyncio.to_thread(self._format_criteria_html)
         await update.effective_message.reply_text(
             f"✅ <b>Criteria Updated!</b>\n\n{text}",
             parse_mode=ParseMode.HTML,
@@ -637,9 +640,9 @@ class TelegramAgentBot:
                 parse_mode=ParseMode.HTML,
             )
             return
-        profile = self.storage.get_criteria_profile()
+        profile = await asyncio.to_thread(self.storage.get_criteria_profile)
         profile.custom_rules.append(rule_text)
-        self.storage.save_criteria_profile(profile)
+        await asyncio.to_thread(self.storage.save_criteria_profile, profile)
         await update.effective_message.reply_text(
             f"✅ Added standing rule: <i>\"{html.escape(rule_text)}\"</i>\n"
             "Send /criteria to view all active rules.",
@@ -660,10 +663,10 @@ class TelegramAgentBot:
 
         if arg.upper().startswith("C") and arg[1:].isdigit():
             c_idx = int(arg[1:]) - 1
-            profile = self.storage.get_criteria_profile()
+            profile = await asyncio.to_thread(self.storage.get_criteria_profile)
             if 0 <= c_idx < len(profile.custom_rules):
                 removed = profile.custom_rules.pop(c_idx)
-                self.storage.save_criteria_profile(profile)
+                await asyncio.to_thread(self.storage.save_criteria_profile, profile)
                 await update.effective_message.reply_text(
                     f"🗑️ Removed custom rule: <i>\"{html.escape(removed)}\"</i>",
                     parse_mode=ParseMode.HTML,
@@ -672,12 +675,11 @@ class TelegramAgentBot:
 
         if arg.isdigit():
             idx = int(arg) - 1
-            no_entries = [
-                e for e in self.storage.get_all_feedback(limit=50) if e.vote == "NO"
-            ]
+            all_feedback = await asyncio.to_thread(self.storage.get_all_feedback, 50)
+            no_entries = [e for e in all_feedback if e.vote == "NO"]
             if 0 <= idx < len(no_entries):
                 target = no_entries[idx]
-                self.storage.delete_feedback_entry(target.listing_id)
+                await asyncio.to_thread(self.storage.delete_feedback_entry, target.listing_id)
                 await update.effective_message.reply_text(
                     f"🗑️ Removed learned rule #{idx + 1}: <i>\"{html.escape(target.reason or target.listing_id)}\"</i>",
                     parse_mode=ParseMode.HTML,
@@ -697,7 +699,7 @@ class TelegramAgentBot:
             return
         query = update.callback_query
         action = (query.data or "").split("|", 1)[-1]
-        profile = self.storage.get_criteria_profile()
+        profile = await asyncio.to_thread(self.storage.get_criteria_profile)
 
         if action == "cycle_beds":
             curr_idx = (
@@ -734,9 +736,9 @@ class TelegramAgentBot:
         elif action == "toggle_digest":
             profile.daily_health_digest_enabled = not profile.daily_health_digest_enabled
 
-        self.storage.save_criteria_profile(profile)
+        await asyncio.to_thread(self.storage.save_criteria_profile, profile)
         await query.answer("Criteria updated!")
-        text, updated_profile = self._format_criteria_html()
+        text, updated_profile = await asyncio.to_thread(self._format_criteria_html)
         if query.message:
             try:
                 await query.edit_message_text(
@@ -764,7 +766,7 @@ class TelegramAgentBot:
         elif action == "top":
             await self._send_top_evaluated(update.effective_chat.id)
         elif action == "criteria":
-            text, profile = self._format_criteria_html()
+            text, profile = await asyncio.to_thread(self._format_criteria_html)
             if self.app:
                 await self.app.bot.send_message(
                     chat_id=update.effective_chat.id,
@@ -773,7 +775,7 @@ class TelegramAgentBot:
                     reply_markup=build_criteria_editor_keyboard(profile),
                 )
         elif action == "memory":
-            memory_block = self.storage.format_feedback_for_prompt(max_entries=25)
+            memory_block = await asyncio.to_thread(self.storage.format_feedback_for_prompt, 25)
             if self.app:
                 await self.app.bot.send_message(
                     chat_id=update.effective_chat.id,
@@ -868,7 +870,7 @@ class TelegramAgentBot:
         """Handle /start and /status commands."""
         if not self._is_authorized(update) or not update.effective_chat:
             return
-        msg = self._format_status_html()
+        msg = await asyncio.to_thread(self._format_status_html)
         if self.app:
             await self.app.bot.send_message(
                 chat_id=update.effective_chat.id,
@@ -881,7 +883,7 @@ class TelegramAgentBot:
         """Display the active feedback training log currently injected into Gemini prompts."""
         if not self._is_authorized(update) or not update.effective_message:
             return
-        memory_block = self.storage.format_feedback_for_prompt(max_entries=25)
+        memory_block = await asyncio.to_thread(self.storage.format_feedback_for_prompt, 25)
         msg = (
             "🧠 <b>Active Training Memory (Injected into Gemini Prompts):</b>\n\n"
             f"<pre>{html.escape(memory_block)}</pre>"
@@ -891,7 +893,7 @@ class TelegramAgentBot:
     async def _execute_scan_and_reply(self, chat_id: int) -> None:
         if not self.app or not self.on_manual_scan:
             return
-        criteria = self.storage.get_criteria_profile()
+        criteria = await asyncio.to_thread(self.storage.get_criteria_profile)
         await self.app.bot.send_message(
             chat_id=chat_id,
             text=(
@@ -916,7 +918,7 @@ class TelegramAgentBot:
         evaluated_count = raw_res.get("gemini_evaluated_count", 0)
 
         if scraped_count == 0:
-            seen_ids, _ = self.storage.get_seen_identifiers()
+            seen_ids, _ = await asyncio.to_thread(self.storage.get_seen_identifiers)
             await self.app.bot.send_message(
                 chat_id=chat_id,
                 text=(
@@ -969,7 +971,7 @@ class TelegramAgentBot:
 
     async def _send_top_evaluated(self, chat_id: int) -> None:
         """Send the top 5 highest-scoring evaluated listings in ranked order (#1 to #5)."""
-        top_items = self.storage.get_top_evaluated_listings(limit=5)
+        top_items = await asyncio.to_thread(self.storage.get_top_evaluated_listings, 5)
         if not top_items and self.app:
             await self.app.bot.send_message(
                 chat_id=chat_id,
@@ -1005,7 +1007,7 @@ class TelegramAgentBot:
         """Send a sample alert card without polluting production storage with synthetic URLs."""
         if not self._is_authorized(update) or not update.effective_chat:
             return
-        real_top = self.storage.get_top_evaluated_listings(limit=1)
+        real_top = await asyncio.to_thread(self.storage.get_top_evaluated_listings, 1)
         if real_top:
             await self.send_high_conviction_alert(
                 real_top[0],
@@ -1023,7 +1025,7 @@ class TelegramAgentBot:
                 "url": "https://streeteasy.com/for-rent/ues/beds%3E=3",
             }
         )
-        evaluation = self.evaluator.evaluate_listing(sample_listing)
+        evaluation = await asyncio.to_thread(self.evaluator.evaluate_listing, sample_listing)
         evaluated = EvaluatedListing(listing=sample_listing, evaluation=evaluation, alerted=True)
         if self.app:
             await self.app.bot.send_message(
@@ -1054,7 +1056,7 @@ class TelegramAgentBot:
             return
 
         chat_id = update.effective_chat.id
-        evaluated = self.storage.get_evaluated_listing(listing_id)
+        evaluated = await asyncio.to_thread(self.storage.get_evaluated_listing, listing_id)
         address_label = (
             evaluated.listing.display_title if evaluated else listing_id
         )
@@ -1067,13 +1069,14 @@ class TelegramAgentBot:
             logger.debug("Could not update inline keyboard markup: %s", exc)
 
         if vote == "YES":
-            self.storage.record_feedback(
+            await asyncio.to_thread(
+                self.storage.record_feedback,
                 listing_id=listing_id,
                 vote="YES",
                 reason="Approved match via Telegram inline button.",
                 feedback_source="inline_button",
             )
-            self.storage.clear_pending_feedback_prompt(chat_id)
+            await asyncio.to_thread(self.storage.clear_pending_feedback_prompt, chat_id)
             await query.answer("👍 Saved to positive training memory!")
             if query.message:
                 await query.message.reply_text(
@@ -1084,7 +1087,8 @@ class TelegramAgentBot:
                     parse_mode=ParseMode.HTML,
                 )
         else:
-            self.storage.record_feedback(
+            await asyncio.to_thread(
+                self.storage.record_feedback,
                 listing_id=listing_id,
                 vote="NO",
                 reason="",
@@ -1106,7 +1110,8 @@ class TelegramAgentBot:
                 )
                 prompt_msg_id = prompt_msg.message_id
 
-            self.storage.set_pending_feedback_prompt(
+            await asyncio.to_thread(
+                self.storage.set_pending_feedback_prompt,
                 chat_id=chat_id,
                 listing_id=listing_id,
                 prompt_message_id=prompt_msg_id,
@@ -1130,13 +1135,16 @@ class TelegramAgentBot:
         _, reason_key, listing_id = parts
         reason_text = QUICK_NO_REASONS.get(reason_key, reason_key)
 
-        entry = self.storage.record_feedback(
+        entry = await asyncio.to_thread(
+            self.storage.record_feedback,
             listing_id=listing_id,
             vote="NO",
             reason=reason_text,
             feedback_source="inline_button",
         )
-        self.storage.clear_pending_feedback_prompt(update.effective_chat.id)
+        await asyncio.to_thread(
+            self.storage.clear_pending_feedback_prompt, update.effective_chat.id
+        )
         addr = entry.listing_snapshot.get("address", listing_id)
 
         await query.answer("🧠 Reason saved to Gemini training memory!")
@@ -1180,10 +1188,11 @@ class TelegramAgentBot:
         if not reason_text:
             return
 
-        listing_id = self._resolve_feedback_target_listing_id(update)
+        listing_id = await asyncio.to_thread(self._resolve_feedback_target_listing_id, update)
         if not listing_id:
             general_id = f"rule:{int(time.time())}"
-            self.storage.record_feedback(
+            await asyncio.to_thread(
+                self.storage.record_feedback,
                 listing_id=general_id,
                 vote="NO",
                 reason=f"General User Criterion: {reason_text}",
@@ -1198,13 +1207,16 @@ class TelegramAgentBot:
             )
             return
 
-        entry = self.storage.record_feedback(
+        entry = await asyncio.to_thread(
+            self.storage.record_feedback,
             listing_id=listing_id,
             vote="NO",
             reason=reason_text,
             feedback_source="text_reply",
         )
-        self.storage.clear_pending_feedback_prompt(update.effective_chat.id)
+        await asyncio.to_thread(
+            self.storage.clear_pending_feedback_prompt, update.effective_chat.id
+        )
         addr = entry.listing_snapshot.get("address", listing_id)
 
         await update.effective_message.reply_text(
@@ -1230,21 +1242,26 @@ class TelegramAgentBot:
         audio_bytearray = await tg_file.download_as_bytearray()
         mime_type = voice.mime_type or "audio/ogg"
 
-        transcribed_reason = self.evaluator.transcribe_voice_feedback(
-            bytes(audio_bytearray), mime_type=mime_type
+        transcribed_reason = await asyncio.to_thread(
+            self.evaluator.transcribe_voice_feedback,
+            bytes(audio_bytearray),
+            mime_type=mime_type,
         )
 
-        listing_id = self._resolve_feedback_target_listing_id(update)
+        listing_id = await asyncio.to_thread(self._resolve_feedback_target_listing_id, update)
         if not listing_id:
             listing_id = f"rule:{int(time.time())}"
 
-        entry = self.storage.record_feedback(
+        entry = await asyncio.to_thread(
+            self.storage.record_feedback,
             listing_id=listing_id,
             vote="NO",
             reason=transcribed_reason,
             feedback_source="voice_note",
         )
-        self.storage.clear_pending_feedback_prompt(update.effective_chat.id)
+        await asyncio.to_thread(
+            self.storage.clear_pending_feedback_prompt, update.effective_chat.id
+        )
         addr = entry.listing_snapshot.get("address", listing_id)
 
         await update.effective_message.reply_text(

@@ -618,7 +618,7 @@ class StreetEasyUESScraper(BaseScraper):
         # 1. Try r.jina.ai (DOM HTML mode with markdown fallback)
         jina_body = await self._fetch_via_jina(client, se_url, is_detail=False)
         if jina_body:
-            items, tot = self._parse_jina_search_payload(jina_body)
+            items, tot = await asyncio.to_thread(self._parse_jina_search_payload, jina_body)
             if items:
                 self._record_provider_event(f"jina:ok({len(items)})")
                 return items, tot, True
@@ -627,7 +627,7 @@ class StreetEasyUESScraper(BaseScraper):
         # 2. Try api.microlink.io DOM <main> HTML
         html_ml = await self._fetch_via_microlink_html(client, se_url, record_diag=True)
         if html_ml:
-            items, tot = self.parse_microlink_search_html(html_ml)
+            items, tot = await asyncio.to_thread(self.parse_microlink_search_html, html_ml)
             if items:
                 self._record_provider_event(f"microlink:ok({len(items)})")
                 return items, tot, True
@@ -636,7 +636,7 @@ class StreetEasyUESScraper(BaseScraper):
         # 3. Try markdown.new
         md_new = await self._fetch_via_markdown_new(client, se_url, record_diag=True)
         if md_new:
-            items, tot = self.parse_jina_markdown(md_new)
+            items, tot = await asyncio.to_thread(self.parse_jina_markdown, md_new)
             if items:
                 self._record_provider_event(f"markdown_new:ok({len(items)})")
                 return items, tot, True
@@ -649,7 +649,7 @@ class StreetEasyUESScraper(BaseScraper):
             self._provider_cooldowns.pop("jina", None)
             jina_retry = await self._fetch_via_jina(client, se_url, is_detail=False)
             if jina_retry:
-                items, tot = self._parse_jina_search_payload(jina_retry)
+                items, tot = await asyncio.to_thread(self._parse_jina_search_payload, jina_retry)
                 if items:
                     self._record_provider_event(f"jina_retry:ok({len(items)})")
                     return items, tot, True
@@ -685,21 +685,21 @@ class StreetEasyUESScraper(BaseScraper):
             # Try Jina DOM HTML first, then Microlink DOM, then markdown.new fallback
             jina_body = await self._fetch_via_jina(http_client, listing.url, is_detail=True)
             if jina_body:
-                parsed = self._parse_jina_detail_payload(jina_body)
+                parsed = await asyncio.to_thread(self._parse_jina_detail_payload, jina_body)
 
             if not parsed or not parsed.get("reachable"):
                 ml_html = await self._fetch_via_microlink_html(
                     http_client, listing.url, record_diag=False
                 )
                 if ml_html:
-                    parsed = parse_microlink_detail_html(ml_html)
+                    parsed = await asyncio.to_thread(parse_microlink_detail_html, ml_html)
 
             if not parsed or not parsed.get("reachable"):
                 md_detail = await self._fetch_via_markdown_new(
                     http_client, listing.url, record_diag=False
                 )
                 if md_detail:
-                    parsed = parse_streeteasy_detail_markdown(md_detail)
+                    parsed = await asyncio.to_thread(parse_streeteasy_detail_markdown, md_detail)
 
             if not parsed or not parsed.get("reachable"):
                 # Listing was just discovered on StreetEasy's live search page; keep search-card data

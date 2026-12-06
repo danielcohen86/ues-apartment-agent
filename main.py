@@ -47,6 +47,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run a single scrape & evaluation pass and exit.",
     )
     parser.add_argument(
+        "--automatic",
+        action="store_true",
+        help="Mark a --once scan as an automatic scheduled run (enables quiet daily check-in and outage alerts).",
+    )
+    parser.add_argument(
         "--demo",
         action="store_true",
         help="Use curated UES seed listings (Carnegie Hill, Yorkville, Lenox Hill) to test the pipeline.",
@@ -94,7 +99,29 @@ async def async_main(
         return 0
 
     if args.once or args.dry_run:
-        await runner.run_scan_cycle(dry_run=args.dry_run)
+        bot_initialized = False
+        if not args.dry_run and runner.bot.app is not None:
+            try:
+                await runner.bot.app.initialize()
+                bot_initialized = True
+            except Exception as tg_exc:
+                logging.getLogger(__name__).warning(
+                    "Telegram bot initialize failed in --once mode (%s); alerts may fail.",
+                    type(tg_exc).__name__,
+                )
+        try:
+            await runner.run_scan_cycle(
+                dry_run=args.dry_run,
+                is_automatic=bool(getattr(args, "automatic", False)),
+            )
+        finally:
+            if bot_initialized and runner.bot.app is not None:
+                try:
+                    await runner.bot.app.shutdown()
+                except Exception as stop_exc:
+                    logging.getLogger(__name__).debug(
+                        "Ignoring Telegram shutdown error in --once mode: %s", stop_exc
+                    )
         return 0
 
     await runner.run_forever()

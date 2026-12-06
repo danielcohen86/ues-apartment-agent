@@ -22,9 +22,8 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5MB per image safety cap
 ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
 
 DEFAULT_MODEL_FALLBACK_CHAIN = (
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
     "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 )

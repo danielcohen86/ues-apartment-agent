@@ -35,7 +35,7 @@ class AgentConfig:
 
     # AI Engine (Gemini Free Tier)
     gemini_api_key: str
-    gemini_model: str = "gemini-3.6-flash"
+    gemini_model: str = "gemini-3.8-flash"
 
     # Notification UI (Telegram Bot API)
     telegram_bot_token: str = ""
@@ -67,17 +67,17 @@ class AgentConfig:
     @classmethod
     def from_env(cls) -> "AgentConfig":
         """Load configuration from environment variables without hardcoded secrets."""
-        gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip().strip('"').strip("'")
         if gemini_api_key == "your_gemini_api_key_here":
             gemini_api_key = ""
 
-        raw_model = os.getenv("GEMINI_MODEL", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
-        if raw_model.startswith(("gemini-2.5", "gemini-2.0", "gemini-1.5")):
+        raw_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+        if raw_model.startswith(("gemini-3.6", "gemini-2.5", "gemini-2.0", "gemini-1.5")):
             logging.info(
-                "Upgrading deprecated GEMINI_MODEL '%s' to live multimodal 'gemini-3.6-flash'.",
+                "Upgrading retiring/deprecated GEMINI_MODEL '%s' to live multimodal 'gemini-3.8-flash'.",
                 raw_model,
             )
-            gemini_model = "gemini-3.6-flash"
+            gemini_model = "gemini-3.8-flash"
         else:
             gemini_model = raw_model
 

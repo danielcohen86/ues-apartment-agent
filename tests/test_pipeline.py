@@ -440,16 +440,21 @@ async def test_streeteasy_only_runner_purges_legacy_craigslist_and_upgrades_mode
 ) -> None:
     from src.scrapers.streeteasy import StreetEasyUESScraper
 
+    monkeypatch.setenv("GEMINI_API_KEY", ' "test-key-123" ')
     monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
     monkeypatch.setenv("ENABLE_DEMO_MODE", "false")
     monkeypatch.setenv("STORAGE_BACKEND", "local")
     monkeypatch.setenv("LOCAL_STORAGE_PATH", "test_prod.json")
     env_cfg = AgentConfig.from_env()
-    assert env_cfg.gemini_model == "gemini-3.6-flash"
+    assert env_cfg.gemini_model == "gemini-3.8-flash"
+    assert env_cfg.gemini_api_key == "test-key-123"
+
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.6-flash")
+    assert AgentConfig.from_env().gemini_model == "gemini-3.8-flash"
 
     prod_cfg = AgentConfig(
         gemini_api_key="",
-        gemini_model="gemini-3.6-flash",
+        gemini_model="gemini-3.8-flash",
         storage_backend="local",
         local_storage_path=tmp_path / "purge_test.json",
         enable_demo_mode=False,
@@ -837,7 +842,7 @@ def test_supabase_resilient_client_recycles_on_transport_error() -> None:
 def test_failed_scan_quick_retry_backoff_schedule(tmp_path: Path) -> None:
     config = AgentConfig(
         gemini_api_key="",
-        gemini_model="gemini-3.6-flash",
+        gemini_model="gemini-3.8-flash",
         storage_backend="local",
         local_storage_path=tmp_path / "backoff.json",
         scan_interval_minutes=360,
@@ -1231,6 +1236,58 @@ async def test_threaded_health_server_responds_even_when_event_loop_blocked(
             await asyncio.wait_for(run_task, timeout=5.0)
     finally:
         server.close()
+
+
+def test_evaluator_prioritizes_gemini_3_8_flash_with_fallback(tmp_path: Path) -> None:
+    config = make_test_config(tmp_path)
+    storage = LocalJSONStorage(config.local_storage_path)
+    evaluator = GeminiListingEvaluator(config=config, storage=storage)
+    models = evaluator._candidate_models()
+    assert models[0] == "gemini-3.8-flash"
+    assert "gemini-3.6-flash" in models[1:]
+
+
+@pytest.mark.asyncio
+async def test_main_once_automatic_initializes_and_shuts_down_telegram_bot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main as main_mod
+    import src.runner as runner_mod
+
+    monkeypatch.setenv("STORAGE_BACKEND", "local")
+    monkeypatch.setenv("LOCAL_STORAGE_PATH", "once_auto_test.json")
+    monkeypatch.setenv("ENABLE_DEMO_MODE", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
+
+    events: list[str] = []
+
+    class FakeBotApp:
+        async def initialize(self) -> None:
+            events.append("initialize")
+
+        async def shutdown(self) -> None:
+            events.append("shutdown")
+
+    orig_init = runner_mod.UESRentalAgentRunner.__init__
+
+    def patched_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self.bot.app = FakeBotApp()
+
+    async def fake_run_scan_cycle(
+        self, dry_run: bool = False, is_automatic: bool = False, now_utc=None
+    ):
+        events.append(f"scan:dry_run={dry_run}:automatic={is_automatic}")
+        return runner_mod.ScanCycleReport()
+
+    monkeypatch.setattr(runner_mod.UESRentalAgentRunner, "__init__", patched_init)
+    monkeypatch.setattr(runner_mod.UESRentalAgentRunner, "run_scan_cycle", fake_run_scan_cycle)
+
+    args = main_mod.parse_args(["--once", "--automatic", "--demo"])
+    exit_code = await main_mod.async_main(args)
+    assert exit_code == 0
+    assert events == ["initialize", "scan:dry_run=False:automatic=True", "shutdown"]
+
 
 
 

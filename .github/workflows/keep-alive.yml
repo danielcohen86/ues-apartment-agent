@@ -15,7 +15,7 @@ concurrency:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - name: Wake and verify Render /healthz
         env:
@@ -24,16 +24,19 @@ jobs:
           set -euo pipefail
 
           UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          MAX_ATTEMPTS=12
+          SLEEP_SECONDS=15
 
-          for attempt in 1 2 3; do
-            echo "Attempt ${attempt}/3: GET ${HEALTHZ_URL}"
+          for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+            echo "Attempt ${attempt}/${MAX_ATTEMPTS}: GET ${HEALTHZ_URL}"
             BODY_FILE="$(mktemp)"
             HTTP_CODE="$(curl -sS -L --max-time 75 \
               -A "${UA}" \
               -H "Accept: application/json,text/html;q=0.9,*/*;q=0.8" \
               -o "${BODY_FILE}" \
               -w "%{http_code}" \
-              "${HEALTHZ_URL}" || echo "000")"
+              "${HEALTHZ_URL}" || true)"
+            HTTP_CODE="${HTTP_CODE:-000}"
 
             echo "HTTP status: ${HTTP_CODE}"
             if [ "${HTTP_CODE}" = "200" ]; then
@@ -47,11 +50,11 @@ jobs:
             echo ""
             rm -f "${BODY_FILE}"
 
-            if [ "${attempt}" -lt 3 ]; then
-              echo "Service may be cold-starting (status ${HTTP_CODE}); waiting 15s before retry..."
-              sleep 15
+            if [ "${attempt}" -lt "${MAX_ATTEMPTS}" ]; then
+              echo "Service may be cold-starting (status ${HTTP_CODE}); waiting ${SLEEP_SECONDS}s before retry..."
+              sleep "${SLEEP_SECONDS}"
             fi
           done
 
-          echo "::error::Render /healthz failed after 3 attempts (last status: ${HTTP_CODE})"
+          echo "::error::Render /healthz failed after ${MAX_ATTEMPTS} attempts (last status: ${HTTP_CODE})"
           exit 1

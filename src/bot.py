@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from datetime import datetime
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 NYC_TZ = ZoneInfo("America/New_York")
@@ -50,6 +50,8 @@ from src.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
 
+TELEGRAM_CALLBACK_DATA_MAX_BYTES = 64
+
 QUICK_NO_REASONS: dict[str, str] = {
     "rooms_small": "Bedrooms / living rooms look too small for a family",
     "kitchen_closed": "Kitchen / pass-through isn't open enough or lacks a real island",
@@ -58,10 +60,33 @@ QUICK_NO_REASONS: dict[str, str] = {
     "layout_choppy": "Choppy layout or too much wasted hallway space",
 }
 
+# Compact 2-char codes keep quick-reason callback_data well under Telegram's 64-byte limit
+# even for long StreetEasy building slugs (legacy `qreason|<long_key>|...` remains accepted).
+QUICK_NO_REASON_CODES: dict[str, str] = {
+    "rs": "rooms_small",
+    "kc": "kitchen_closed",
+    "lw": "location_weak",
+    "lt": "light_weak",
+    "lc": "layout_choppy",
+}
+
 RENT_CYCLE_STEPS = [15000, 18000, 20000, 25000, 30000, 40000]
 BEDS_CYCLE_STEPS = [3.0, 3.5, 4.0]
 BATHS_CYCLE_STEPS = [1.5, 2.0, 2.5, 3.0]
 SQFT_CYCLE_STEPS: list[int | None] = [None, 1500, 1800, 2000, 2400]
+
+
+def _pack_callback_data(prefix: str, listing_id: str) -> str:
+    """Build a Telegram callback_data payload guaranteed to fit within 64 UTF-8 bytes.
+
+    If ``prefix + listing_id`` fits within Telegram's 64-byte limit, the full
+    ``listing_id`` is embedded directly. Otherwise, only ``prefix`` is emitted and
+    the callback handler resolves the ``listing_id`` from the message text or pending state.
+    """
+    candidate = f"{prefix}{listing_id}"
+    if len(candidate.encode("utf-8")) <= TELEGRAM_CALLBACK_DATA_MAX_BYTES:
+        return candidate
+    return prefix
 
 
 def build_feedback_keyboard(
@@ -83,8 +108,12 @@ def build_feedback_keyboard(
 
     keyboard = [
         [
-            InlineKeyboardButton(yes_label, callback_data=f"vote|YES|{listing_id}"),
-            InlineKeyboardButton(no_label, callback_data=f"vote|NO|{listing_id}"),
+            InlineKeyboardButton(
+                yes_label, callback_data=_pack_callback_data("vote|YES|", listing_id)
+            ),
+            InlineKeyboardButton(
+                no_label, callback_data=_pack_callback_data("vote|NO|", listing_id)
+            ),
         ]
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -95,23 +124,24 @@ def build_quick_reasons_keyboard(listing_id: str) -> InlineKeyboardMarkup:
     keyboard = [
         [
             InlineKeyboardButton(
-                "🛏️ Rooms too small", callback_data=f"qreason|rooms_small|{listing_id}"
+                "🛏️ Rooms too small", callback_data=_pack_callback_data("qr|rs|", listing_id)
             ),
             InlineKeyboardButton(
-                "🍳 Kitchen not open", callback_data=f"qreason|kitchen_closed|{listing_id}"
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                "📍 Location not great", callback_data=f"qreason|location_weak|{listing_id}"
-            ),
-            InlineKeyboardButton(
-                "🌑 Not enough light", callback_data=f"qreason|light_weak|{listing_id}"
+                "🍳 Kitchen not open", callback_data=_pack_callback_data("qr|kc|", listing_id)
             ),
         ],
         [
             InlineKeyboardButton(
-                "📐 Choppy layout / hallway", callback_data=f"qreason|layout_choppy|{listing_id}"
+                "📍 Location not great", callback_data=_pack_callback_data("qr|lw|", listing_id)
+            ),
+            InlineKeyboardButton(
+                "🌑 Not enough light", callback_data=_pack_callback_data("qr|lt|", listing_id)
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "📐 Choppy layout / hallway",
+                callback_data=_pack_callback_data("qr|lc|", listing_id),
             ),
         ],
     ]
@@ -372,7 +402,9 @@ class TelegramAgentBot:
         app.add_handler(CommandHandler("test_alert", self.cmd_test_alert))
         app.add_handler(CallbackQueryHandler(self.handle_vote_callback, pattern=r"^vote\|"))
         app.add_handler(
-            CallbackQueryHandler(self.handle_quick_reason_callback, pattern=r"^qreason\|")
+            CallbackQueryHandler(
+                self.handle_quick_reason_callback, pattern=r"^(?:qreason|qr)\|"
+            )
         )
         app.add_handler(
             CallbackQueryHandler(self.handle_show_top_callback, pattern=r"^show_top$")
@@ -389,6 +421,40 @@ class TelegramAgentBot:
         app.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text_feedback)
         )
+        app.add_error_handler(self._handle_error)
+
+    async def _handle_error(
+        self, update: object, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Log unexpected Telegram handler exceptions so callback failures are visible in logs."""
+        logger.error(
+            "Unhandled Telegram bot exception: %s",
+            context.error,
+            exc_info=context.error,
+        )
+
+    @staticmethod
+    def _extract_listing_id_from_text(text: str | None) -> str | None:
+        """Extract a listing_id from an alert or follow-up message containing `Ref:` or `ID:`."""
+        if not text:
+            return None
+        for prefix in ("Ref: ", "ID: "):
+            if prefix in text:
+                after = text.split(prefix, 1)[1].strip()
+                token = after.split()[0].strip()
+                if token:
+                    return token
+        return None
+
+    @staticmethod
+    async def _safe_answer_callback(
+        query: Any, text: str | None = None, *, show_alert: bool = False
+    ) -> None:
+        """Answer a Telegram callback query without failing on stale cold-start queries."""
+        try:
+            await query.answer(text=text, show_alert=show_alert)
+        except Exception as exc:
+            logger.debug("Could not answer callback query: %s", exc)
 
     async def send_info_message(
         self,
@@ -737,7 +803,7 @@ class TelegramAgentBot:
             profile.daily_health_digest_enabled = not profile.daily_health_digest_enabled
 
         await asyncio.to_thread(self.storage.save_criteria_profile, profile)
-        await query.answer("Criteria updated!")
+        await self._safe_answer_callback(query, "Criteria updated!")
         text, updated_profile = await asyncio.to_thread(self._format_criteria_html)
         if query.message:
             try:
@@ -757,7 +823,7 @@ class TelegramAgentBot:
             return
         query = update.callback_query
         action = (query.data or "").split("|", 1)[-1]
-        await query.answer()
+        await self._safe_answer_callback(query)
 
         if action == "calibrate":
             await self._execute_calibrate(update.effective_chat.id)
@@ -1000,7 +1066,9 @@ class TelegramAgentBot:
         """Handle the [ 👀 Show Top 5 Evaluated Apartments ] button."""
         if not self._is_authorized(update) or not update.callback_query or not update.effective_chat:
             return
-        await update.callback_query.answer("Loading top ranked apartments...")
+        await self._safe_answer_callback(
+            update.callback_query, "Loading top ranked apartments..."
+        )
         await self._send_top_evaluated(update.effective_chat.id)
 
     async def cmd_test_alert(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1047,74 +1115,127 @@ class TelegramAgentBot:
 
         parts = query.data.split("|", 2)
         if len(parts) != 3:
-            await query.answer("Invalid callback payload.")
+            await self._safe_answer_callback(query, "Invalid callback payload.")
             return
 
         _, vote, listing_id = parts
         if vote not in ("YES", "NO"):
-            await query.answer("Invalid vote option.")
+            await self._safe_answer_callback(query, "Invalid vote option.")
+            return
+
+        if not listing_id and query.message:
+            msg_text = getattr(query.message, "text", None) or getattr(
+                query.message, "caption", None
+            )
+            listing_id = self._extract_listing_id_from_text(msg_text) or ""
+        if not listing_id:
+            await self._safe_answer_callback(
+                query, "Could not identify this listing.", show_alert=True
+            )
             return
 
         chat_id = update.effective_chat.id
-        evaluated = await asyncio.to_thread(self.storage.get_evaluated_listing, listing_id)
-        address_label = (
-            evaluated.listing.display_title if evaluated else listing_id
-        )
-
         try:
-            await query.edit_message_reply_markup(
-                reply_markup=build_feedback_keyboard(listing_id, selected_vote=vote)
+            evaluated = await asyncio.to_thread(
+                self.storage.get_evaluated_listing, listing_id
             )
+            address_label = (
+                evaluated.listing.display_title if evaluated else listing_id
+            )
+
+            try:
+                await query.edit_message_reply_markup(
+                    reply_markup=build_feedback_keyboard(listing_id, selected_vote=vote)
+                )
+            except Exception as exc:
+                logger.debug("Could not update inline keyboard markup: %s", exc)
+
+            if vote == "YES":
+                await asyncio.to_thread(
+                    self.storage.record_feedback,
+                    listing_id=listing_id,
+                    vote="YES",
+                    reason="Approved match via Telegram inline button.",
+                    feedback_source="inline_button",
+                )
+                await asyncio.to_thread(
+                    self.storage.clear_pending_feedback_prompt, chat_id
+                )
+                await self._safe_answer_callback(
+                    query, "👍 Saved to positive training memory!"
+                )
+                if query.message:
+                    await query.message.reply_text(
+                        f"✅ <b>Saved YES 👍 for {html.escape(address_label)}</b>.\n"
+                        "Gemini will boost the ranking score of similar layouts and exposures. "
+                        "<i>(Tip: Reply to this message if you want to note what you liked most!)</i>\n"
+                        f"<code>Ref: {html.escape(listing_id)}</code>",
+                        parse_mode=ParseMode.HTML,
+                    )
+            else:
+                await asyncio.to_thread(
+                    self.storage.record_feedback,
+                    listing_id=listing_id,
+                    vote="NO",
+                    reason="",
+                    feedback_source="inline_button",
+                )
+                await asyncio.to_thread(
+                    self.storage.set_pending_feedback_prompt,
+                    chat_id=chat_id,
+                    listing_id=listing_id,
+                    prompt_message_id=None,
+                )
+                await self._safe_answer_callback(
+                    query, "👎 Marked as NO. Tap a reason or send a text/voice note!"
+                )
+                prompt_msg_id: int | None = None
+                if query.message:
+                    prompt_text = (
+                        f"👎 <b>Marked NO for {html.escape(address_label)}</b>.\n\n"
+                        "<b>Why wasn't it a fit?</b>\n"
+                        "• Tap a quick reason below, <b>OR</b>\n"
+                        "• Send a quick <b>text message</b> or <b>voice note</b> with any detail "
+                        "(e.g., <i>\"Pass-through isn't open enough\"</i>, <i>\"Rooms too small\"</i>, "
+                        "or <i>\"Too far east on 86th\"</i>).\n"
+                        f"<code>Ref: {html.escape(listing_id)}</code>"
+                    )
+                    try:
+                        prompt_msg = await query.message.reply_text(
+                            prompt_text,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=build_quick_reasons_keyboard(listing_id),
+                        )
+                    except Exception as reply_exc:
+                        logger.warning(
+                            "Quick-reason keyboard reply failed (%s); falling back to plain text prompt.",
+                            reply_exc,
+                        )
+                        prompt_msg = await query.message.reply_text(
+                            prompt_text,
+                            parse_mode=ParseMode.HTML,
+                        )
+                    prompt_msg_id = prompt_msg.message_id
+
+                if prompt_msg_id is not None:
+                    await asyncio.to_thread(
+                        self.storage.set_pending_feedback_prompt,
+                        chat_id=chat_id,
+                        listing_id=listing_id,
+                        prompt_message_id=prompt_msg_id,
+                    )
         except Exception as exc:
-            logger.debug("Could not update inline keyboard markup: %s", exc)
-
-        if vote == "YES":
-            await asyncio.to_thread(
-                self.storage.record_feedback,
-                listing_id=listing_id,
-                vote="YES",
-                reason="Approved match via Telegram inline button.",
-                feedback_source="inline_button",
+            logger.error(
+                "Error handling %s vote callback for listing_id=%s: %s",
+                vote,
+                listing_id,
+                exc,
+                exc_info=True,
             )
-            await asyncio.to_thread(self.storage.clear_pending_feedback_prompt, chat_id)
-            await query.answer("👍 Saved to positive training memory!")
-            if query.message:
-                await query.message.reply_text(
-                    f"✅ <b>Saved YES 👍 for {html.escape(address_label)}</b>.\n"
-                    "Gemini will boost the ranking score of similar layouts and exposures. "
-                    "<i>(Tip: Reply to this message if you want to note what you liked most!)</i>\n"
-                    f"<code>Ref: {html.escape(listing_id)}</code>",
-                    parse_mode=ParseMode.HTML,
-                )
-        else:
-            await asyncio.to_thread(
-                self.storage.record_feedback,
-                listing_id=listing_id,
-                vote="NO",
-                reason="",
-                feedback_source="inline_button",
-            )
-            await query.answer("👎 Marked as NO. Tap a reason or send a text/voice note!")
-            prompt_msg_id: int | None = None
-            if query.message:
-                prompt_msg = await query.message.reply_text(
-                    f"👎 <b>Marked NO for {html.escape(address_label)}</b>.\n\n"
-                    "<b>Why wasn't it a fit?</b>\n"
-                    "• Tap a quick reason below, <b>OR</b>\n"
-                    "• Send a quick <b>text message</b> or <b>voice note</b> with any detail "
-                    "(e.g., <i>\"Pass-through isn't open enough\"</i>, <i>\"Rooms too small\"</i>, "
-                    "or <i>\"Too far east on 86th\"</i>).\n"
-                    f"<code>Ref: {html.escape(listing_id)}</code>",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=build_quick_reasons_keyboard(listing_id),
-                )
-                prompt_msg_id = prompt_msg.message_id
-
-            await asyncio.to_thread(
-                self.storage.set_pending_feedback_prompt,
-                chat_id=chat_id,
-                listing_id=listing_id,
-                prompt_message_id=prompt_msg_id,
+            await self._safe_answer_callback(
+                query,
+                "Temporary error saving your vote — please tap again in a moment.",
+                show_alert=True,
             )
 
     async def handle_quick_reason_callback(
@@ -1129,46 +1250,77 @@ class TelegramAgentBot:
 
         parts = query.data.split("|", 2)
         if len(parts) != 3:
-            await query.answer("Invalid reason payload.")
+            await self._safe_answer_callback(query, "Invalid reason payload.")
             return
 
-        _, reason_key, listing_id = parts
+        _, raw_reason_key, listing_id = parts
+        reason_key = QUICK_NO_REASON_CODES.get(raw_reason_key, raw_reason_key)
         reason_text = QUICK_NO_REASONS.get(reason_key, reason_key)
 
-        entry = await asyncio.to_thread(
-            self.storage.record_feedback,
-            listing_id=listing_id,
-            vote="NO",
-            reason=reason_text,
-            feedback_source="inline_button",
-        )
-        await asyncio.to_thread(
-            self.storage.clear_pending_feedback_prompt, update.effective_chat.id
-        )
-        addr = entry.listing_snapshot.get("address", listing_id)
+        chat_id = update.effective_chat.id
+        try:
+            if not listing_id and query.message:
+                msg_text = getattr(query.message, "text", None) or getattr(
+                    query.message, "caption", None
+                )
+                listing_id = self._extract_listing_id_from_text(msg_text) or ""
+            if not listing_id:
+                pending = await asyncio.to_thread(
+                    self.storage.get_pending_feedback_prompt, chat_id
+                )
+                if pending:
+                    listing_id = pending.listing_id
+            if not listing_id:
+                await self._safe_answer_callback(
+                    query, "Could not identify listing for this reason.", show_alert=True
+                )
+                return
 
-        await query.answer("🧠 Reason saved to Gemini training memory!")
-        if query.message:
-            await query.message.reply_text(
-                f"🧠 <b>Training Memory Updated!</b>\n"
-                f"• <b>Property:</b> {html.escape(str(addr))}\n"
-                f"• <b>Learned Disqualifier:</b> <i>\"{html.escape(reason_text)}\"</i>\n\n"
-                "You can still send an extra text or voice note if you want to add more detail, "
-                "or view all rules with /criteria.",
-                parse_mode=ParseMode.HTML,
+            entry = await asyncio.to_thread(
+                self.storage.record_feedback,
+                listing_id=listing_id,
+                vote="NO",
+                reason=reason_text,
+                feedback_source="inline_button",
+            )
+            await asyncio.to_thread(
+                self.storage.clear_pending_feedback_prompt, chat_id
+            )
+            addr = entry.listing_snapshot.get("address", listing_id)
+
+            await self._safe_answer_callback(
+                query, "🧠 Reason saved to Gemini training memory!"
+            )
+            if query.message:
+                await query.message.reply_text(
+                    f"🧠 <b>Training Memory Updated!</b>\n"
+                    f"• <b>Property:</b> {html.escape(str(addr))}\n"
+                    f"• <b>Learned Disqualifier:</b> <i>\"{html.escape(reason_text)}\"</i>\n\n"
+                    "You can still send an extra text or voice note if you want to add more detail, "
+                    "or view all rules with /criteria.",
+                    parse_mode=ParseMode.HTML,
+                )
+        except Exception as exc:
+            logger.error(
+                "Error handling quick-reason callback (%s) for listing_id=%s: %s",
+                reason_key,
+                listing_id,
+                exc,
+                exc_info=True,
+            )
+            await self._safe_answer_callback(
+                query,
+                "Temporary error saving reason — please try again.",
+                show_alert=True,
             )
 
     def _resolve_feedback_target_listing_id(self, update: Update) -> str | None:
         msg = update.effective_message
         chat = update.effective_chat
         if msg and msg.reply_to_message and msg.reply_to_message.text:
-            reply_text = msg.reply_to_message.text
-            for prefix in ("Ref: ", "ID: "):
-                if prefix in reply_text:
-                    after = reply_text.split(prefix, 1)[1].strip()
-                    token = after.split()[0].strip()
-                    if token:
-                        return token
+            extracted = self._extract_listing_id_from_text(msg.reply_to_message.text)
+            if extracted:
+                return extracted
 
         if chat:
             pending = self.storage.get_pending_feedback_prompt(chat.id)

@@ -920,7 +920,7 @@ class UESRentalAgentRunner:
                     await self.bot.register_bot_commands_menu()
                     await self.bot.app.start()
                     if self.bot.app.updater:
-                        await self.bot.app.updater.start_polling(drop_pending_updates=True)
+                        await self.bot.app.updater.start_polling(drop_pending_updates=False)
                     break
                 except Exception as tg_exc:
                     logger.warning(

@@ -1289,9 +1289,171 @@ async def test_main_once_automatic_initializes_and_shuts_down_telegram_bot(
     assert events == ["initialize", "scan:dry_run=False:automatic=True", "shutdown"]
 
 
+def test_feedback_and_quick_reason_keyboards_respect_telegram_64_byte_limit() -> None:
+    from src.bot import (
+        TELEGRAM_CALLBACK_DATA_MAX_BYTES,
+        build_quick_reasons_keyboard,
+    )
+
+    for listing_id in (
+        "se:999",
+        "se:the-carnegie-park-200-east-94-street-new_york-12a",  # 52 bytes (previously broke qreason|)
+        "se:" + "very-long-building-name-upper-east-side-" * 3 + "ph1",  # > 120 bytes
+    ):
+        for kb in (
+            build_feedback_keyboard(listing_id),
+            build_quick_reasons_keyboard(listing_id),
+        ):
+            for row in kb.inline_keyboard:
+                for btn in row:
+                    assert btn.callback_data is not None
+                    assert len(btn.callback_data.encode("utf-8")) <= TELEGRAM_CALLBACK_DATA_MAX_BYTES
 
 
+@pytest.mark.asyncio
+async def test_no_vote_and_quick_reason_callbacks_handle_long_slugs_and_stale_queries(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from src.bot import TelegramAgentBot
+
+    config = make_test_config(tmp_path)
+    storage = LocalJSONStorage(config.local_storage_path)
+    evaluator = GeminiListingEvaluator(config=config, storage=storage)
+    bot = TelegramAgentBot(config=config, storage=storage, evaluator=evaluator)
+
+    long_listing_id = "se:the-carnegie-park-200-east-94-street-new_york-penthouse-12a-extremely-long"
+    replies: list[tuple[str, object]] = []
+
+    class FakeMessage:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.message_id = 42
+
+        async def reply_text(self, text: str, **kwargs):
+            replies.append((text, kwargs.get("reply_markup")))
+            return SimpleNamespace(message_id=99)
+
+    class FakeCallbackQuery:
+        def __init__(self, data: str, message: FakeMessage, fail_answer: bool = False) -> None:
+            self.data = data
+            self.message = message
+            self._fail_answer = fail_answer
+            self.answered: list[str | None] = []
+
+        async def edit_message_reply_markup(self, reply_markup=None) -> None:
+            return None
+
+        async def answer(self, text: str | None = None, show_alert: bool = False) -> None:
+            if self._fail_answer:
+                raise RuntimeError("Query is too old and response timeout expired")
+            self.answered.append(text)
+
+    chat_id = config.telegram_allowed_chat_id or 12345
+    alert_msg = FakeMessage(f"Listing card\nID: {long_listing_id}")
+    # Simulates an over-64-byte listing_id whose vote button omitted the suffix, plus a stale query.answer
+    no_query = FakeCallbackQuery("vote|NO|", alert_msg, fail_answer=True)
+    no_update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id),
+        callback_query=no_query,
+    )
+
+    await bot.handle_vote_callback(no_update, SimpleNamespace())
+
+    feedback_rows = storage.get_all_feedback()
+    assert len(feedback_rows) == 1
+    assert feedback_rows[0].listing_id == long_listing_id
+    assert feedback_rows[0].vote == "NO"
+    pending = storage.get_pending_feedback_prompt(chat_id)
+    assert pending is not None
+    assert pending.listing_id == long_listing_id
+    assert len(replies) == 1
+    quick_kb = replies[0][1]
+    assert quick_kb is not None
+    # Every quick-reason button must stay within 64 bytes
+    kitchen_btn = quick_kb.inline_keyboard[0][1]
+    assert kitchen_btn.callback_data == "qr|kc|"
+
+    # Tapping the compact quick-reason button resolves the long listing_id from Ref:/pending prompt
+    qr_msg = FakeMessage(f"👎 Marked NO\nRef: {long_listing_id}")
+    qr_query = FakeCallbackQuery("qr|kc|", qr_msg)
+    qr_update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id),
+        callback_query=qr_query,
+    )
+    await bot.handle_quick_reason_callback(qr_update, SimpleNamespace())
+
+    updated = storage.get_all_feedback()
+    assert "open enough" in updated[0].reason.lower()
+    assert storage.get_pending_feedback_prompt(chat_id) is None
+
+    # Legacy `qreason|<long_key>|<id>` format must still work for already-sent Telegram cards
+    legacy_query = FakeCallbackQuery("qreason|rooms_small|se:legacy-1", FakeMessage("legacy"))
+    legacy_update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id),
+        callback_query=legacy_query,
+    )
+    await bot.handle_quick_reason_callback(legacy_update, SimpleNamespace())
+    by_id = {f.listing_id: f for f in storage.get_all_feedback()}
+    assert "too small" in by_id["se:legacy-1"].reason.lower()
 
 
+@pytest.mark.asyncio
+async def test_runner_starts_telegram_polling_without_dropping_pending_updates(
+    tmp_path: Path,
+) -> None:
+    config = make_test_config(tmp_path)
+    storage = LocalJSONStorage(config.local_storage_path)
+    storage.save_criteria_profile(
+        SearchCriteriaProfile(
+            calibration_completed=True,
+            streeteasy_calibration_v3_completed=True,
+        )
+    )
+    runner = UESRentalAgentRunner(
+        config=config,
+        storage=storage,
+        scrapers=[MockUESScraper()],
+    )
 
+    polling_kwargs: list[dict[str, object]] = []
 
+    class FakeUpdater:
+        running = False
+
+        async def start_polling(self, **kwargs) -> None:
+            polling_kwargs.append(kwargs)
+            self.running = True
+
+        async def stop(self) -> None:
+            self.running = False
+
+    class FakeApp:
+        running = False
+        updater = FakeUpdater()
+
+        async def initialize(self) -> None:
+            return None
+
+        async def start(self) -> None:
+            self.running = True
+
+        async def stop(self) -> None:
+            self.running = False
+
+        async def shutdown(self) -> None:
+            return None
+
+    async def noop_menu() -> None:
+        return None
+
+    async def noop_scan(is_automatic: bool = False):
+        runner.request_shutdown()
+        return None
+
+    runner.bot.app = FakeApp()  # type: ignore[assignment]
+    runner.bot.register_bot_commands_menu = noop_menu  # type: ignore[method-assign]
+    runner.run_scan_cycle = noop_scan  # type: ignore[method-assign]
+
+    await runner.run_forever()
+    assert polling_kwargs == [{"drop_pending_updates": False}]
